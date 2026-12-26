@@ -1,7 +1,7 @@
 import type React from 'react';
-import { useState } from 'react';
-import { FastForward } from 'lucide-react';
-import type { GameState } from '../poker/gameEngine';
+import { useMemo, useState } from 'react';
+import { FastForward, ArrowUp, ChevronsUp, Zap, CornerUpRight } from 'lucide-react';
+import type { ActionEvent, BettingStreet, GameState } from '../poker/gameEngine';
 import { getSeatPosition } from '../poker/gameEngine';
 import type { Card } from '../poker/deck';
 import type { OpponentRangeEstimate } from '../poker/rangeEstimator';
@@ -16,25 +16,96 @@ interface PokerTableProps {
   debugMode?: boolean;
 }
 
+type AggroTier = 'none' | 'bet' | 'raise' | 'rereaise' | 'cap';
+
+interface SeatActionMeta {
+  tier: AggroTier;
+  pillLabel: string;
+  bubbleTag: string;
+  isCheckRaise: boolean;
+  eventIndex: number;
+}
+
+interface LatestAggressor {
+  seatIndex: number;
+  shortName: string;
+  position: string;
+  tier: AggroTier;
+  verb: string;
+  targetBet: number;
+  isCheckRaise: boolean;
+  eventIndex: number;
+}
+
+const BETTING_STREETS = new Set<string>(['preflop', 'flop', 'turn', 'river']);
+
+// Bet bubble coordinates positioned in the open felt lane between each seat and the center board
 const betPositions = [
-  { bottom: '15%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 0 (Hero)
-  { bottom: '21%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                      // Seat 1
-  { top: '50%', left: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 2
-  { top: '18%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                         // Seat 3
-  { top: '18%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 4
-  { top: '18%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                        // Seat 5
-  { top: '50%', right: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },       // Seat 6
-  { bottom: '21%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                     // Seat 7
+  { bottom: '24%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 0 (Hero)
+  { bottom: '26%', left: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                    // Seat 1
+  { top: '50%', left: '16.5%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 2
+  { top: '25%', left: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                       // Seat 3
+  { top: '23%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 4
+  { top: '25%', right: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                      // Seat 5
+  { top: '50%', right: '16.5%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },     // Seat 6
+  { bottom: '26%', right: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                   // Seat 7
 ];
 
-const getActionStyleClass = (action: string) => {
+function classifyAggressiveEvent(ev: ActionEvent): {
+  tier: AggroTier;
+  shortTag: string;
+  pillPrefix: string;
+  verb: string;
+} {
+  const isPreflop = ev.street === 'preflop';
+  if (ev.raisesCountAfter >= 4) {
+    return { tier: 'cap', shortTag: 'CAP', pillPrefix: 'Cap', verb: 'capped to' };
+  }
+  if (ev.action === 'bet') {
+    return { tier: 'bet', shortTag: 'BET', pillPrefix: 'Bet', verb: 'bet' };
+  }
+  if (ev.isCheckRaise) {
+    return { tier: 'rereaise', shortTag: 'C/R', pillPrefix: 'C/R', verb: 'check-raised to' };
+  }
+  if (isPreflop) {
+    if (ev.raisesCountAfter === 1) {
+      return { tier: 'raise', shortTag: 'RAISE', pillPrefix: 'Raise', verb: 'raised to' };
+    }
+    if (ev.raisesCountAfter === 2) {
+      return { tier: 'rereaise', shortTag: '3-BET', pillPrefix: '3-Bet', verb: '3-bet to' };
+    }
+    return { tier: 'rereaise', shortTag: '4-BET', pillPrefix: '4-Bet', verb: '4-bet to' };
+  }
+  // Postflop raise
+  if (ev.raisesCountAfter === 2) {
+    return { tier: 'raise', shortTag: 'RAISE', pillPrefix: 'Raise', verb: 'raised to' };
+  }
+  return { tier: 'rereaise', shortTag: '3-BET', pillPrefix: '3-Bet', verb: '3-bet to' };
+}
+
+const getActionStyleClass = (action: string, tier: AggroTier) => {
+  if (tier === 'cap') return 'action-pill action-cap';
+  if (tier === 'rereaise') return 'action-pill action-rereaise';
+  if (tier === 'raise') return 'action-pill action-raise';
+  if (tier === 'bet') return 'action-pill action-bet';
+
   const norm = action.toLowerCase();
   if (norm.startsWith('fold')) return 'action-pill action-fold';
   if (norm.startsWith('check')) return 'action-pill action-check';
   if (norm.startsWith('call') || norm.startsWith('sb') || norm.startsWith('bb')) return 'action-pill action-call';
-  if (norm.startsWith('raise') || norm.startsWith('bet')) return 'action-pill action-raise';
+  if (norm.startsWith('bet')) return 'action-pill action-bet';
+  if (norm.startsWith('raise')) return 'action-pill action-raise';
   if (norm.startsWith('cap')) return 'action-pill action-cap';
   return 'action-pill';
+};
+
+const renderTierIcon = (tier: AggroTier, isCheckRaise: boolean, size = 11) => {
+  if (tier === 'cap') return <Zap size={size} strokeWidth={2.5} />;
+  if (isCheckRaise) return <CornerUpRight size={size} strokeWidth={2.5} />;
+  if (tier === 'rereaise') return <ChevronsUp size={size} strokeWidth={2.5} />;
+  if (tier === 'raise') return <ChevronsUp size={size} strokeWidth={2.3} />;
+  if (tier === 'bet') return <ArrowUp size={size} strokeWidth={2.5} />;
+  return null;
 };
 
 export const PokerTable: React.FC<PokerTableProps> = ({
@@ -59,11 +130,66 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     currentStreet,
     currentBet,
     raisesCount,
+    actionLog,
   } = gameState;
 
   const isHandActive = currentStreet !== 'complete';
+  const isBettingStreet = BETTING_STREETS.has(currentStreet);
   const hero = players[0];
   const isHeroTurn = activePlayerIndex === 0 && isHandActive;
+
+  // Derive per-seat aggression state and latest street aggressor from actionLog
+  const streetActionSummary = useMemo<{
+    seatMeta: Record<number, SeatActionMeta>;
+    latestAggressor: LatestAggressor | null;
+  }>(() => {
+    const seatMeta: Record<number, SeatActionMeta> = {};
+    let latestAggressor: LatestAggressor | null = null;
+
+    if (!isBettingStreet) {
+      return { seatMeta, latestAggressor };
+    }
+
+    const activeStreet = currentStreet as BettingStreet;
+    for (let idx = 0; idx < actionLog.length; idx++) {
+      const ev = actionLog[idx];
+      if (ev.street !== activeStreet) continue;
+      if (ev.action === 'bet' || ev.action === 'raise') {
+        const cls = classifyAggressiveEvent(ev);
+        const eventNewBet = ev.currentBetBefore - ev.facingToCall + ev.amount;
+
+        seatMeta[ev.seatIndex] = {
+          tier: cls.tier,
+          pillLabel: `${cls.pillPrefix} $${eventNewBet}`,
+          bubbleTag: cls.shortTag,
+          isCheckRaise: ev.isCheckRaise,
+          eventIndex: idx,
+        };
+
+        latestAggressor = {
+          seatIndex: ev.seatIndex,
+          shortName: ev.playerName.split(' ')[0],
+          position: ev.position,
+          tier: cls.tier,
+          verb: cls.verb,
+          targetBet: eventNewBet,
+          isCheckRaise: ev.isCheckRaise,
+          eventIndex: idx,
+        };
+      } else {
+        // Player subsequently called, checked, or folded on this street
+        seatMeta[ev.seatIndex] = {
+          tier: 'none',
+          pillLabel: '',
+          bubbleTag: '',
+          isCheckRaise: false,
+          eventIndex: idx,
+        };
+      }
+    }
+
+    return { seatMeta, latestAggressor };
+  }, [actionLog, currentStreet, isBettingStreet]);
 
   // Limits Bet sizes
   const isPreflopOrFlop = currentStreet === 'preflop' || currentStreet === 'flop';
@@ -85,9 +211,9 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     const rankStr = rankNames[card.rank] || card.rank.toString();
     return (
       <div className={`card ${isRed ? 'suit-red' : 'suit-black'} ${isHero ? 'hero-card' : ''}`}>
-        <div style={{ alignSelf: 'flex-start', fontSize: isHero ? '0.95rem' : '0.65rem', lineHeight: 1 }}>{rankStr}</div>
-        <div style={{ alignSelf: 'center', fontSize: isHero ? '1.8rem' : '0.9rem', lineHeight: 1, margin: isHero ? '0px 0' : '-2px 0' }}>{suitSymbols[card.suit]}</div>
-        <div style={{ alignSelf: 'flex-end', fontSize: isHero ? '0.95rem' : '0.65rem', lineHeight: 1, transform: 'rotate(180deg)' }}>{rankStr}</div>
+        <div style={{ alignSelf: 'flex-start', fontSize: isHero ? '0.8rem' : '0.65rem', lineHeight: 1 }}>{rankStr}</div>
+        <div style={{ alignSelf: 'center', fontSize: isHero ? '1.35rem' : '0.9rem', lineHeight: 1, margin: isHero ? '0px 0' : '-2px 0' }}>{suitSymbols[card.suit]}</div>
+        <div style={{ alignSelf: 'flex-end', fontSize: isHero ? '0.8rem' : '0.65rem', lineHeight: 1, transform: 'rotate(180deg)' }}>{rankStr}</div>
       </div>
     );
   };
@@ -100,9 +226,9 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     const rankStr = rankNames[card.rank] || card.rank.toString();
     return (
       <div className={`board-card ${isRed ? 'suit-red' : 'suit-black'}`}>
-        <div style={{ alignSelf: 'flex-start', fontSize: '0.75rem', lineHeight: 1 }}>{rankStr}</div>
-        <div style={{ alignSelf: 'center', fontSize: '1.3rem', lineHeight: 1 }}>{suitSymbols[card.suit]}</div>
-        <div style={{ alignSelf: 'flex-end', fontSize: '0.75rem', lineHeight: 1, transform: 'rotate(180deg)' }}>{rankStr}</div>
+        <div style={{ alignSelf: 'flex-start', fontSize: '0.68rem', lineHeight: 1 }}>{rankStr}</div>
+        <div style={{ alignSelf: 'center', fontSize: '1.15rem', lineHeight: 1 }}>{suitSymbols[card.suit]}</div>
+        <div style={{ alignSelf: 'flex-end', fontSize: '0.68rem', lineHeight: 1, transform: 'rotate(180deg)' }}>{rankStr}</div>
       </div>
     );
   };
@@ -115,26 +241,36 @@ export const PokerTable: React.FC<PokerTableProps> = ({
       : undefined;
   const showPopover = Boolean(hoveredEstimate && hoveredEstimate.hasActed);
 
+  const { seatMeta, latestAggressor } = streetActionSummary;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '1rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.85rem' }}>
       {/* Flat Stage Wrapper (hosts un-tilted hover range popover cleanly above 3D felt) */}
       <div className="table-stage">
         <div className="table-area">
           <div className="table-felt-ring" />
 
-          {/* Center of Table (Board, Pot, Rake) */}
+          {/* Center of Table (Board, Pot, Cap Pips, Aggression Cue) */}
           <div className="table-center">
-            <div className="pot-info">
+            <div className="pot-header-row">
               <div className="pot-bubble">
-                <span>POT:</span>
+                <span className="pot-label">POT</span>
                 <span>${pot.toFixed(2)}</span>
               </div>
-              <div style={{ fontSize: '0.7rem', color: 'var(--accent-cyan)', marginTop: '2px', fontFamily: 'var(--font-mono)', fontWeight: 'bold', letterSpacing: '0.3px' }}>
-                4/8 Limit | Cap: {raisesCount}/4 Raises
+              <div className="cap-meter" title={`4/8 Limit — ${raisesCount} of 4 raises on this street`}>
+                <span className="cap-meter-limit">4/8</span>
+                <div className="cap-pips">
+                  {[1, 2, 3, 4].map(pip => (
+                    <span
+                      key={pip}
+                      className={`cap-pip ${pip <= raisesCount ? (raisesCount >= 4 ? 'pip-cap' : pip === 1 ? 'pip-bet' : 'pip-raise') : ''}`}
+                    />
+                  ))}
+                </div>
+                <span className={`cap-count ${raisesCount >= 4 ? 'is-capped' : ''}`}>
+                  {raisesCount >= 4 ? 'CAP' : `${raisesCount}/4`}
+                </span>
               </div>
-              {rake > 0 && (
-                <span className="rake-info">Rake: ${rake.toFixed(2)}</span>
-              )}
             </div>
 
             <div className="board-row">
@@ -144,24 +280,64 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               {communityCards.length >= 4 ? renderBoardCard(communityCards[3]) : <div className="board-card-placeholder">T</div>}
               {communityCards.length >= 5 ? renderBoardCard(communityCards[4]) : <div className="board-card-placeholder">R</div>}
             </div>
+
+            {/* Compact Street Aggression / Status Callout */}
+            <div className="center-status-strip">
+              {isBettingStreet && latestAggressor ? (
+                <div
+                  key={`aggro-${latestAggressor.eventIndex}`}
+                  className={`aggro-ticker aggro-ticker-${latestAggressor.tier}`}
+                >
+                  {renderTierIcon(latestAggressor.tier, latestAggressor.isCheckRaise, 11)}
+                  <span>
+                    <strong>{latestAggressor.shortName}</strong> ({latestAggressor.position}) {latestAggressor.verb} <strong>${latestAggressor.targetBet}</strong>
+                  </span>
+                </div>
+              ) : rake > 0 ? (
+                <span className="rake-info">Rake: ${rake.toFixed(2)}</span>
+              ) : (
+                <span className="street-idle-label">
+                  {isBettingStreet
+                    ? `${currentStreet.toUpperCase()} • ${currentBet > 0 ? `To call $${currentBet}` : 'No bet yet'}`
+                    : 'Ready for next hand'}
+                </span>
+              )}
+            </div>
           </div>
 
           {/* Bet Bubbles */}
           {players.map((p, idx) => {
             if (!p.isActive || p.currentStreetBet === 0) return null;
             const pos = betPositions[idx];
+            const meta = seatMeta[idx];
+            const tier: AggroTier = meta?.tier ?? 'none';
+            const isLeadAggressor = Boolean(latestAggressor && latestAggressor.seatIndex === idx && tier !== 'none');
+            const bubbleClass = [
+              'table-bet-bubble',
+              tier !== 'none' ? `bet-tier-${tier}` : 'bet-tier-passive',
+              isLeadAggressor ? 'bet-lead-aggressor' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+
             return (
               <div
-                key={`bet-${p.id}`}
-                className="table-bet-bubble"
+                key={`bet-${p.id}-${tier !== 'none' ? meta?.eventIndex : 'p'}`}
+                className={bubbleClass}
                 style={{
                   position: 'absolute',
                   ...pos,
-                  zIndex: 4,
+                  zIndex: isLeadAggressor ? 6 : 4,
                   pointerEvents: 'none',
                 }}
               >
-                ${p.currentStreetBet}
+                {tier !== 'none' && (
+                  <span className="bet-action-tag">
+                    {renderTierIcon(tier, Boolean(meta?.isCheckRaise), 10)}
+                    <span>{meta?.bubbleTag}</span>
+                  </span>
+                )}
+                <span className="bet-amount-val">${p.currentStreetBet}</span>
               </div>
             );
           })}
@@ -174,11 +350,28 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               const seatPos = getSeatPosition(idx, btnIndex);
               const oppRange = !p.isHero ? opponentRanges[p.id] : undefined;
               const hasHoverRange = Boolean(oppRange && oppRange.hasActed);
+              const meta = seatMeta[idx];
+              const tier: AggroTier = isBettingStreet ? (meta?.tier ?? 'none') : 'none';
+              const isLeadAggressor = Boolean(isBettingStreet && latestAggressor && latestAggressor.seatIndex === idx && tier !== 'none');
+              const displayAction = tier !== 'none' && meta?.pillLabel ? meta.pillLabel : p.lastAction;
+
+              const seatClasses = [
+                'seat',
+                `seat-${idx}`,
+                isTurn ? 'active-turn' : '',
+                isWinner ? 'winner-highlight' : '',
+                !p.isActive && isHandActive ? 'folded' : '',
+                hasHoverRange ? 'has-range-hover' : '',
+                tier !== 'none' && !isWinner ? `seat-aggro-${tier}` : '',
+                isLeadAggressor && !isWinner ? 'seat-lead-aggressor' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
 
               return (
                 <div
                   key={p.id}
-                  className={`seat seat-${idx} ${isTurn ? 'active-turn' : ''} ${isWinner ? 'winner-highlight' : ''} ${!p.isActive && isHandActive ? 'folded' : ''} ${hasHoverRange ? 'has-range-hover' : ''}`}
+                  className={seatClasses}
                   onMouseEnter={() => {
                     if (!p.isHero) setHoveredSeatIdx(idx);
                   }}
@@ -186,6 +379,15 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     setHoveredSeatIdx(prev => (prev === idx ? null : prev));
                   }}
                 >
+                  {/* Expanding pulse flash when this seat makes a bet/raise/cap */}
+                  {tier !== 'none' && meta && (
+                    <span
+                      key={`flash-${meta.eventIndex}`}
+                      className={`seat-aggro-flash flash-${tier}`}
+                      aria-hidden="true"
+                    />
+                  )}
+
                   {/* Dealer Button Badge */}
                   {btnIndex === idx && <div className="badge-dealer">D</div>}
 
@@ -203,16 +405,17 @@ export const PokerTable: React.FC<PokerTableProps> = ({
 
                   {/* Cards rendering */}
                   {p.isActive && p.holeCards.length === 2 && (
-                    <div className="cards-row" style={{ height: p.isHero ? '82px' : 'auto', alignItems: 'center' }}>
+                    <div className="cards-row" style={{ height: p.isHero ? '66px' : 'auto', alignItems: 'center' }}>
                       {renderCard(p.holeCards[0], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
                       {renderCard(p.holeCards[1], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
                     </div>
                   )}
 
                   {/* Last action pill */}
-                  {p.lastAction && (
-                    <div className={getActionStyleClass(p.lastAction)}>
-                      {p.lastAction}
+                  {displayAction && (
+                    <div className={getActionStyleClass(displayAction, tier)}>
+                      {tier !== 'none' && renderTierIcon(tier, Boolean(meta?.isCheckRaise), 10)}
+                      <span>{displayAction}</span>
                     </div>
                   )}
 
