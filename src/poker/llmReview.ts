@@ -22,17 +22,18 @@ export interface OpenRouterChatResponse {
   } | null;
 }
 
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-helium';
+
 export const OPENROUTER_MODEL_PRESETS: { id: string; label: string }[] = [
-  { id: 'anthropic/claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (Sharp & Concise)' },
-  { id: 'openai/gpt-5', label: 'GPT-5 (Deep Math)' },
-  { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro (Analytical)' },
-  { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1 (Reasoning)' },
-  { id: 'anthropic/claude-haiku-4.5', label: 'Claude Haiku 4.5 (Fast / Low Cost)' },
+  { id: 'google/gemini-helium', label: 'Gemini Helium (Default)' },
+  { id: 'openai/gpt-6-luna', label: 'GPT-6 Luna (Cheaper Backup)' },
+  { id: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash (Even Cheaper)' },
+  { id: 'anthropic/claude-sonnet-5.6', label: 'Claude Sonnet 5.6 (Premium)' },
 ];
 
-const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v1';
+const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v2';
 
-export function loadSavedOpenRouterModel(fallback = 'anthropic/claude-sonnet-4.5'): string {
+export function loadSavedOpenRouterModel(fallback = DEFAULT_OPENROUTER_MODEL): string {
   if (typeof window === 'undefined' || !window.localStorage) return fallback;
   try {
     const val = window.localStorage.getItem(MODEL_STORAGE_KEY);
@@ -291,15 +292,15 @@ export async function fetchOpenRouterStatus(): Promise<OpenRouterStatus> {
   try {
     const res = await fetch('/api/openrouter/status', { method: 'GET', cache: 'no-store' });
     if (!res.ok) {
-      return { serverKeyConfigured: false, defaultModel: 'anthropic/claude-sonnet-4.5' };
+      return { serverKeyConfigured: false, defaultModel: DEFAULT_OPENROUTER_MODEL };
     }
     const data = (await res.json()) as Partial<OpenRouterStatus>;
     return {
       serverKeyConfigured: Boolean(data.serverKeyConfigured),
-      defaultModel: typeof data.defaultModel === 'string' ? data.defaultModel : 'anthropic/claude-sonnet-4.5',
+      defaultModel: typeof data.defaultModel === 'string' ? data.defaultModel : DEFAULT_OPENROUTER_MODEL,
     };
   } catch {
-    return { serverKeyConfigured: false, defaultModel: 'anthropic/claude-sonnet-4.5' };
+    return { serverKeyConfigured: false, defaultModel: DEFAULT_OPENROUTER_MODEL };
   }
 }
 

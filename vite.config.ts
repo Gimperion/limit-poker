@@ -54,7 +54,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
       }
       sendJson(res, 200, {
         serverKeyConfigured: Boolean(serverApiKey),
-        defaultModel: defaultModel || 'anthropic/claude-sonnet-4.5',
+        defaultModel: defaultModel || 'google/gemini-helium',
       });
     });
 
@@ -69,7 +69,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
       try {
         const body = (await readJsonBody(req)) as Record<string, unknown>;
         const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
-        const model = rawModel || defaultModel || 'anthropic/claude-sonnet-4.5';
+        const model = rawModel || defaultModel || 'google/gemini-helium';
 
         if (!MODEL_SLUG_RE.test(model)) {
           sendJson(res, 400, { error: 'Invalid OpenRouter model identifier.' });
@@ -186,7 +186,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const serverApiKey = (env.OPENROUTER_API_KEY || process.env.OPENROUTER_API_KEY || '').trim();
-  const defaultModel = (env.OPENROUTER_DEFAULT_MODEL || process.env.OPENROUTER_DEFAULT_MODEL || 'anthropic/claude-sonnet-4.5').trim();
+  const defaultModel = (env.OPENROUTER_DEFAULT_MODEL || process.env.OPENROUTER_DEFAULT_MODEL || 'google/gemini-helium').trim();
 
   return {
     plugins: [react(), createOpenRouterProxyPlugin(serverApiKey, defaultModel)],
