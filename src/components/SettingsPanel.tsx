@@ -2,12 +2,14 @@ import type React from 'react';
 import { Settings, RefreshCw } from 'lucide-react';
 
 interface SettingsPanelProps {
-  speed: number; // delay in ms
+  speed: number;
   setSpeed: (speed: number) => void;
   autoPlayHero: boolean;
   setAutoPlayHero: (val: boolean) => void;
   autoNextHand: boolean;
   setAutoNextHand: (val: boolean) => void;
+  autoFastForwardOnFold: boolean;
+  setAutoFastForwardOnFold: (val: boolean) => void;
   historyAwarenessScale: number;
   setHistoryAwarenessScale: (val: number) => void;
   debugMode: boolean;
@@ -22,6 +24,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   setAutoPlayHero,
   autoNextHand,
   setAutoNextHand,
+  autoFastForwardOnFold,
+  setAutoFastForwardOnFold,
   historyAwarenessScale,
   setHistoryAwarenessScale,
   debugMode,
@@ -51,7 +55,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <Settings size={16} style={{ verticalAlign: 'middle', marginRight: '6px' }} />
         Simulation Settings
       </h3>
-      
+
       <div className="setting-item">
         <div className="setting-label">
           <span>AI Action Speed</span>
@@ -92,11 +96,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', cursor: 'pointer' }}>
           <input
             type="checkbox"
-            checked={autoPlayHero}
-            onChange={(e) => setAutoPlayHero(e.target.checked)}
+            checked={autoFastForwardOnFold}
+            onChange={(e) => setAutoFastForwardOnFold(e.target.checked)}
             style={{ accentColor: 'var(--accent-blue)' }}
           />
-          <span>Auto-Play Hero (Spectate Mode)</span>
+          <span>Auto Fast-Forward on Fold</span>
         </label>
 
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', cursor: 'pointer' }}>
@@ -112,11 +116,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', cursor: 'pointer' }}>
           <input
             type="checkbox"
+            checked={autoPlayHero}
+            onChange={(e) => setAutoPlayHero(e.target.checked)}
+            style={{ accentColor: 'var(--accent-blue)' }}
+          />
+          <span>Auto-Play Hero (Spectate Mode)</span>
+        </label>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', cursor: 'pointer' }}>
+          <input
+            type="checkbox"
             checked={debugMode}
             onChange={(e) => setDebugMode(e.target.checked)}
             style={{ accentColor: 'var(--accent-blue)' }}
           />
-          <span>Debug Mode (Reveal Hands on Fold)</span>
+          <span>Debug Mode (Reveal Styles &amp; Hands on Fold)</span>
         </label>
       </div>
 
@@ -126,7 +140,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         style={{ width: '100%', fontSize: '0.8rem', padding: '6px 12px', marginTop: '8px', display: 'flex', flexDirection: 'row', gap: '6px', alignItems: 'center' }}
       >
         <RefreshCw size={14} />
-        Reset All Stacks to $400
+        Reset Stacks &amp; Session Stats
       </button>
     </div>
   );

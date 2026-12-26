@@ -1,9 +1,9 @@
 import type React from 'react';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Coins, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { PokerTable } from './components/PokerTable';
-import { HandHistory } from './components/HandHistory';
+import { TrainingSidebar } from './components/TrainingSidebar';
 import { StatsPanel } from './components/StatsPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 
@@ -11,167 +11,214 @@ import {
   createInitialState,
   startHand,
   processAction,
-  triggerAIAction
+  triggerAIAction,
+  fastForwardHand,
 } from './poker/gameEngine';
 import type { GameState } from './poker/gameEngine';
 import { makeAIDecision } from './poker/ai';
+import {
+  createEmptySessionMemory,
+  recordCompletedHand,
+} from './poker/sessionMemory';
+import type { SessionMemory } from './poker/sessionMemory';
+import {
+  loadHeroPreflopTargets,
+  saveHeroPreflopTargets,
+} from './poker/preflopModel';
+import type { HeroPreflopTargets } from './poker/preflopModel';
+import { estimateAllOpponentRanges } from './poker/rangeEstimator';
+
+interface SimState {
+  gameState: GameState;
+  sessionMemory: SessionMemory;
+}
+
+const HERO_AUTO_PROFILE = {
+  name: 'Hero (Auto)',
+  style: 'TAG' as const,
+  isPositionAware: true,
+  baseChenThreshold: 5.0,
+  raiseChenThreshold: 8.0,
+  randomnessFactor: 0.9,
+  postFlopAggression: 0.65,
+  historyAwareness: 0.75,
+};
 
 export const App: React.FC = () => {
-  const [gameState, setGameState] = useState<GameState>(createInitialState());
-  const [speed, setSpeed] = useState<number>(800); // speed delay in ms
+  const [simState, setSimState] = useState<SimState>(() => ({
+    gameState: createInitialState(),
+    sessionMemory: createEmptySessionMemory(),
+  }));
+  const { gameState, sessionMemory } = simState;
+
+  const [speed, setSpeed] = useState<number>(800);
   const [autoPlayHero, setAutoPlayHero] = useState<boolean>(false);
   const [autoNextHand, setAutoNextHand] = useState<boolean>(false);
+  const [autoFastForwardOnFold, setAutoFastForwardOnFold] = useState<boolean>(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
   const [historyAwarenessScale, setHistoryAwarenessScale] = useState<number>(1.0);
   const [debugMode, setDebugMode] = useState<boolean>(false);
-  
-  // Session statistics state
-  const [handsPlayed, setHandsPlayed] = useState<number>(0);
-  const [handsWon, setHandsWon] = useState<number>(0);
-  const [flopsSeen, setFlopsSeen] = useState<number>(0);
-  const [totalRake, setTotalRake] = useState<number>(0);
-  
-  // Track which hand numbers have had their stats processed
-  const processedHandNumRef = useRef<number>(0);
+  const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
+
   const nextHandTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Reset all players' stack sizes to $400
-  const handleResetChips = () => {
-    setGameState(prev => ({
-      ...prev,
-      players: prev.players.map(p => ({ ...p, chips: 400 }))
-    }));
-    // Reset stats
-    setHandsPlayed(0);
-    setHandsWon(0);
-    setFlopsSeen(0);
-    setTotalRake(0);
-    processedHandNumRef.current = 0;
-  };
+  const handleUpdateTargets = useCallback((next: HeroPreflopTargets) => {
+    setHeroTargets(next);
+    saveHeroPreflopTargets(next);
+  }, []);
 
-  // Perform a user action (Hero turn)
-  const handleHeroAction = (action: 'fold' | 'call' | 'raise') => {
-    setGameState(prev => processAction(prev, action));
-  };
+  // Atomically update gameState and record completed hand stats into sessionMemory
+  const commitTransition = useCallback((fn: (prev: SimState) => GameState) => {
+    setSimState(prev => {
+      const nextGame = fn(prev);
+      const nextMemory =
+        nextGame.currentStreet === 'complete'
+          ? recordCompletedHand(prev.sessionMemory, nextGame)
+          : prev.sessionMemory;
+      return { gameState: nextGame, sessionMemory: nextMemory };
+    });
+  }, []);
+
+  // Reset all players' stack sizes to $400 and clear session memory
+  const handleResetChips = useCallback(() => {
+    setSimState(prev => ({
+      gameState: {
+        ...prev.gameState,
+        players: prev.gameState.players.map(p => ({ ...p, chips: 400 })),
+      },
+      sessionMemory: createEmptySessionMemory(),
+    }));
+  }, []);
 
   // Start a new hand
-  const handleStartHand = () => {
+  const handleStartHand = useCallback(() => {
     if (nextHandTimeoutRef.current) {
       clearTimeout(nextHandTimeoutRef.current);
+      nextHandTimeoutRef.current = null;
     }
-    setGameState(prev => startHand(prev));
-  };
+    commitTransition(prev => startHand(prev.gameState));
+  }, [commitTransition]);
 
-  // Statistics Aggregation: triggers when hand is complete
-  useEffect(() => {
-    const isComplete = gameState.currentStreet === 'complete';
-    const handNum = gameState.handCount;
-    
-    if (isComplete && handNum > 0 && processedHandNumRef.current < handNum) {
-      processedHandNumRef.current = handNum;
-      
-      // Update statistics
-      setHandsPlayed(prev => prev + 1);
-      setTotalRake(prev => prev + gameState.rake);
-      
-      if (gameState.winners.includes(0)) {
-        setHandsWon(prev => prev + 1);
-      }
-      
-      // Did we see the flop? (i.e. did we deal at least 3 community cards during the hand?)
-      if (gameState.communityCards.length >= 3) {
-        setFlopsSeen(prev => prev + 1);
-      }
-    }
-  }, [gameState.currentStreet, gameState.handCount, gameState.winners, gameState.rake, gameState.communityCards.length]);
+  // Perform a user action (Hero turn)
+  const handleHeroAction = useCallback(
+    (action: 'fold' | 'call' | 'raise') => {
+      commitTransition(prev => {
+        const afterHero = processAction(prev.gameState, action);
+        if (action === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete') {
+          return fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory);
+        }
+        return afterHero;
+      });
+    },
+    [commitTransition, autoFastForwardOnFold, historyAwarenessScale]
+  );
+
+  // Manual Fast-Forward when Hero folded
+  const handleFastForward = useCallback(() => {
+    commitTransition(prev =>
+      fastForwardHand(prev.gameState, historyAwarenessScale, prev.sessionMemory)
+    );
+  }, [commitTransition, historyAwarenessScale]);
+
+  // Memoize opponent preflop ranges (only recomputes when preflop actions or known dead cards change)
+  const preflopActionCount = gameState.actionLog.reduce(
+    (acc, ev) => (ev.street === 'preflop' ? acc + 1 : acc),
+    0
+  );
+  const opponentRanges = useMemo(
+    () => estimateAllOpponentRanges(gameState),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [gameState.handCount, preflopActionCount, gameState.communityCards.length]
+  );
 
   // Main Simulation loop: manages AI turns and Auto-Play Hero actions
   useEffect(() => {
     const isComplete = gameState.currentStreet === 'complete';
     if (isComplete) {
-      // If Auto next hand is enabled, schedule next hand
       if (autoNextHand) {
         nextHandTimeoutRef.current = setTimeout(() => {
           handleStartHand();
-        }, 2200); // 2.2 second delay for reading results
+        }, 2200);
       }
-      return;
+      return () => {
+        if (nextHandTimeoutRef.current) {
+          clearTimeout(nextHandTimeoutRef.current);
+          nextHandTimeoutRef.current = null;
+        }
+      };
     }
 
     const activeIdx = gameState.activePlayerIndex;
-    if (activeIdx === -1) return; // Wait for transitions
+    if (activeIdx === -1) return;
 
     const activePlayer = gameState.players[activeIdx];
-    
-    // AI Turn or Auto-Play Hero Turn
     const isAITurn = !activePlayer.isHero;
     const isAutoHeroTurn = activePlayer.isHero && autoPlayHero;
 
     if (isAITurn || isAutoHeroTurn) {
       const timer = setTimeout(() => {
         if (isAITurn) {
-          // Process AI action
-          setGameState(prev => triggerAIAction(prev, historyAwarenessScale));
+          commitTransition(prev =>
+            triggerAIAction(prev.gameState, historyAwarenessScale, prev.sessionMemory)
+          );
         } else {
-          // Process Auto-Play Hero action using a STANDARD profile decision maker
-          const heroAIProfile = {
-            name: "Hero (Auto)",
-            style: 'STANDARD' as const,
-            isPositionAware: true,
-            baseChenThreshold: 6.5,
-            raiseChenThreshold: 8.5,
-            randomnessFactor: 1.0,
-            postFlopAggression: 0.50,
-            historyAwareness: 0.60
-          };
-          
-          const isPreflop = gameState.currentStreet === 'preflop';
-          const isFlop = gameState.currentStreet === 'flop';
-          const minBetSize = (isPreflop || isFlop) ? 4 : 8;
-          const toCall = gameState.currentBet - activePlayer.currentStreetBet;
+          commitTransition(prev => {
+            const g = prev.gameState;
+            const heroPlayer = g.players[0];
+            if (g.activePlayerIndex !== 0 || g.currentStreet === 'complete' || g.currentStreet === 'showdown') {
+              return g;
+            }
+            const isPreflop = g.currentStreet === 'preflop';
+            const isFlop = g.currentStreet === 'flop';
+            const minBetSize = (isPreflop || isFlop) ? 4 : 8;
+            const toCall = Math.max(0, g.currentBet - heroPlayer.currentStreetBet);
 
-          const decision = makeAIDecision({
-            profile: heroAIProfile,
-            holeCards: activePlayer.holeCards,
-            communityCards: gameState.communityCards,
-            street: gameState.currentStreet as 'preflop' | 'flop' | 'turn' | 'river',
-            toCall,
-            currentBet: gameState.currentBet,
-            raisesCount: gameState.raisesCount,
-            btnIndex: gameState.btnIndex,
-            seatIndex: 0,
-            potSize: gameState.pot,
-            minRaise: minBetSize,
-            players: gameState.players,
-            historyAwarenessScale
+            const decision = makeAIDecision({
+              profile: HERO_AUTO_PROFILE,
+              holeCards: heroPlayer.holeCards,
+              communityCards: g.communityCards,
+              street: g.currentStreet,
+              toCall,
+              currentBet: g.currentBet,
+              raisesCount: g.raisesCount,
+              btnIndex: g.btnIndex,
+              seatIndex: 0,
+              potSize: g.pot,
+              minRaise: minBetSize,
+              players: g.players,
+              historyAwarenessScale,
+              preflopAggressorId: g.preflopAggressorId,
+              actionLog: g.actionLog,
+              sessionMemory: prev.sessionMemory,
+            });
+
+            const afterHero = processAction(g, decision);
+            if (decision === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete') {
+              return fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory);
+            }
+            return afterHero;
           });
-
-          setGameState(prev => processAction(prev, decision));
         }
       }, speed);
 
       return () => clearTimeout(timer);
     }
   }, [
+    gameState.handCount,
     gameState.currentStreet,
     gameState.activePlayerIndex,
     gameState.currentBet,
     gameState.raisesCount,
-    gameState.btnIndex,
     gameState.pot,
-    gameState.communityCards,
+    gameState.players,
     speed,
     autoPlayHero,
     autoNextHand,
-    historyAwarenessScale
+    autoFastForwardOnFold,
+    historyAwarenessScale,
+    commitTransition,
+    handleStartHand,
   ]);
-
-  // Clean up timeouts on unmount
-  useEffect(() => {
-    return () => {
-      if (nextHandTimeoutRef.current) clearTimeout(nextHandTimeoutRef.current);
-    };
-  }, []);
 
   return (
     <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -193,18 +240,20 @@ export const App: React.FC = () => {
               gap: '6px',
               alignItems: 'center',
               cursor: 'pointer',
-              minHeight: '28px'
+              minHeight: '28px',
             }}
           >
             {sidebarCollapsed ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
-            <span>{sidebarCollapsed ? 'Show Logs' : 'Hide Logs'}</span>
+            <span>{sidebarCollapsed ? 'Show Panel' : 'Hide Panel'}</span>
           </button>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <Coins size={16} style={{ color: 'var(--accent-emerald)' }} />
-            <span>Chips: <strong style={{ color: 'var(--accent-emerald)' }}>${gameState.players[0].chips.toFixed(2)}</strong></span>
+            <span>
+              Chips: <strong style={{ color: 'var(--accent-emerald)' }}>${gameState.players[0].chips.toFixed(2)}</strong>
+            </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center' }}>
-            <span>Hands Played: <strong>{handsPlayed}</strong></span>
+            <span>Hands Played: <strong>{sessionMemory.hero.handsPlayed}</strong></span>
           </div>
         </div>
       </header>
@@ -214,18 +263,19 @@ export const App: React.FC = () => {
           gameState={gameState}
           onAction={handleHeroAction}
           onStartHand={handleStartHand}
+          onFastForward={handleFastForward}
+          opponentRanges={opponentRanges}
           debugMode={debugMode}
         />
 
         <div className="panels-grid">
           <StatsPanel
-            handsPlayed={handsPlayed}
-            handsWon={handsWon}
-            flopsSeen={flopsSeen}
-            totalRake={totalRake}
+            heroStats={sessionMemory.hero}
+            heroTargets={heroTargets}
             heroChips={gameState.players[0].chips}
             startingChips={400}
             players={gameState.players}
+            debugMode={debugMode}
           />
           <SettingsPanel
             speed={speed}
@@ -234,6 +284,8 @@ export const App: React.FC = () => {
             setAutoPlayHero={setAutoPlayHero}
             autoNextHand={autoNextHand}
             setAutoNextHand={setAutoNextHand}
+            autoFastForwardOnFold={autoFastForwardOnFold}
+            setAutoFastForwardOnFold={setAutoFastForwardOnFold}
             historyAwarenessScale={historyAwarenessScale}
             setHistoryAwarenessScale={setHistoryAwarenessScale}
             debugMode={debugMode}
@@ -244,7 +296,13 @@ export const App: React.FC = () => {
       </main>
 
       <aside className="sidebar">
-        <HandHistory logs={gameState.handHistory} />
+        <TrainingSidebar
+          gameState={gameState}
+          opponentRanges={opponentRanges}
+          heroTargets={heroTargets}
+          onUpdateTargets={handleUpdateTargets}
+          heroStats={sessionMemory.hero}
+        />
       </aside>
     </div>
   );

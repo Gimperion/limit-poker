@@ -1,23 +1,30 @@
 import type React from 'react';
+import { useState } from 'react';
+import { FastForward } from 'lucide-react';
 import type { GameState } from '../poker/gameEngine';
+import { getSeatPosition } from '../poker/gameEngine';
 import type { Card } from '../poker/deck';
+import type { OpponentRangeEstimate } from '../poker/rangeEstimator';
+import { OpponentRangePopover } from './OpponentRangePopover';
 
 interface PokerTableProps {
   gameState: GameState;
   onAction: (action: 'fold' | 'call' | 'raise') => void;
   onStartHand: () => void;
+  onFastForward: () => void;
+  opponentRanges: Record<number, OpponentRangeEstimate>;
   debugMode?: boolean;
 }
 
 const betPositions = [
   { bottom: '15%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 0 (Hero)
-  { bottom: '21%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                                    // Seat 1
-  { top: '50%', left: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },         // Seat 2
-  { top: '18%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                                        // Seat 3
-  { top: '18%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },         // Seat 4
-  { top: '18%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                                       // Seat 5
-  { top: '50%', right: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 6
-  { bottom: '21%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' }                                     // Seat 7
+  { bottom: '21%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                      // Seat 1
+  { top: '50%', left: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 2
+  { top: '18%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                         // Seat 3
+  { top: '18%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 4
+  { top: '18%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                        // Seat 5
+  { top: '50%', right: '14%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },       // Seat 6
+  { bottom: '21%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                     // Seat 7
 ];
 
 const getActionStyleClass = (action: string) => {
@@ -34,8 +41,12 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   gameState,
   onAction,
   onStartHand,
-  debugMode = false
+  onFastForward,
+  opponentRanges,
+  debugMode = false,
 }) => {
+  const [hoveredSeatIdx, setHoveredSeatIdx] = useState<number | null>(null);
+
   const {
     players,
     communityCards,
@@ -47,7 +58,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     activePlayerIndex,
     currentStreet,
     currentBet,
-    raisesCount
+    raisesCount,
   } = gameState;
 
   const isHandActive = currentStreet !== 'complete';
@@ -59,7 +70,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   const limitBetSize = isPreflopOrFlop ? 4 : 8;
 
   // Calculate Hero's Action Amounts
-  const toCall = currentBet - hero.currentStreetBet;
+  const toCall = Math.max(0, currentBet - hero.currentStreetBet);
   const isCapped = raisesCount >= 4;
   const raiseAmount = currentBet === 0 ? limitBetSize : currentBet + limitBetSize;
 
@@ -96,113 +107,136 @@ export const PokerTable: React.FC<PokerTableProps> = ({
     );
   };
 
-  // Check if player is a winner
-  const isPlayerWinner = (playerIdx: number) => {
-    return gameState.winners.includes(playerIdx);
-  };
+  const isPlayerWinner = (playerIdx: number) => gameState.winners.includes(playerIdx);
+
+  const hoveredEstimate =
+    hoveredSeatIdx !== null && hoveredSeatIdx > 0
+      ? opponentRanges[hoveredSeatIdx]
+      : undefined;
+  const showPopover = Boolean(hoveredEstimate && hoveredEstimate.hasActed);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '1rem' }}>
-      
-      {/* Visual Poker Table felt */}
-      <div className="table-area">
-        <div className="table-felt-ring" />
-        
-        {/* Render Center of Table (Board, Pot, Rake) */}
-        <div className="table-center">
-          <div className="pot-info">
-            <div className="pot-bubble">
-              <span>POT:</span>
-              <span>${pot.toFixed(2)}</span>
+      {/* Flat Stage Wrapper (hosts un-tilted hover range popover cleanly above 3D felt) */}
+      <div className="table-stage">
+        <div className="table-area">
+          <div className="table-felt-ring" />
+
+          {/* Center of Table (Board, Pot, Rake) */}
+          <div className="table-center">
+            <div className="pot-info">
+              <div className="pot-bubble">
+                <span>POT:</span>
+                <span>${pot.toFixed(2)}</span>
+              </div>
+              <div style={{ fontSize: '0.7rem', color: 'var(--accent-cyan)', marginTop: '2px', fontFamily: 'var(--font-mono)', fontWeight: 'bold', letterSpacing: '0.3px' }}>
+                4/8 Limit | Cap: {raisesCount}/4 Raises
+              </div>
+              {rake > 0 && (
+                <span className="rake-info">Rake: ${rake.toFixed(2)}</span>
+              )}
             </div>
-            <div style={{ fontSize: '0.7rem', color: 'var(--accent-cyan)', marginTop: '2px', fontFamily: 'var(--font-mono)', fontWeight: 'bold', letterSpacing: '0.3px' }}>
-              4/8 Limit | Cap: {raisesCount}/4 Raises
+
+            <div className="board-row">
+              {communityCards.length >= 1 ? renderBoardCard(communityCards[0]) : <div className="board-card-placeholder">F1</div>}
+              {communityCards.length >= 2 ? renderBoardCard(communityCards[1]) : <div className="board-card-placeholder">F2</div>}
+              {communityCards.length >= 3 ? renderBoardCard(communityCards[2]) : <div className="board-card-placeholder">F3</div>}
+              {communityCards.length >= 4 ? renderBoardCard(communityCards[3]) : <div className="board-card-placeholder">T</div>}
+              {communityCards.length >= 5 ? renderBoardCard(communityCards[4]) : <div className="board-card-placeholder">R</div>}
             </div>
-            {rake > 0 && (
-              <span className="rake-info">Rake: ${rake.toFixed(2)}</span>
-            )}
           </div>
 
-          <div className="board-row">
-            {/* Flop */}
-            {communityCards.length >= 1 ? renderBoardCard(communityCards[0]) : <div className="board-card-placeholder">F1</div>}
-            {communityCards.length >= 2 ? renderBoardCard(communityCards[1]) : <div className="board-card-placeholder">F2</div>}
-            {communityCards.length >= 3 ? renderBoardCard(communityCards[2]) : <div className="board-card-placeholder">F3</div>}
-            
-            {/* Turn */}
-            {communityCards.length >= 4 ? renderBoardCard(communityCards[4 - 1]) : <div className="board-card-placeholder">T</div>}
-            
-            {/* River */}
-            {communityCards.length >= 5 ? renderBoardCard(communityCards[5 - 1]) : <div className="board-card-placeholder">R</div>}
-          </div>
-        </div>
-
-        {/* Render Bet Bubbles closer to center */}
-        {players.map((p, idx) => {
-          if (!p.isActive || p.currentStreetBet === 0) return null;
-          const pos = betPositions[idx];
-          return (
-            <div
-              key={`bet-${p.id}`}
-              className="table-bet-bubble"
-              style={{
-                position: 'absolute',
-                ...pos,
-                zIndex: 4,
-                pointerEvents: 'none'
-              }}
-            >
-              ${p.currentStreetBet}
-            </div>
-          );
-        })}
-
-        {/* Render Player Seats */}
-        <div className="seats-container">
+          {/* Bet Bubbles */}
           {players.map((p, idx) => {
-            const isTurn = activePlayerIndex === idx && isHandActive;
-            const isWinner = isPlayerWinner(idx);
-            
+            if (!p.isActive || p.currentStreetBet === 0) return null;
+            const pos = betPositions[idx];
             return (
               <div
-                key={p.id}
-                className={`seat seat-${idx} ${isTurn ? 'active-turn' : ''} ${isWinner ? 'winner-highlight' : ''} ${!p.isActive && isHandActive ? 'folded' : ''}`}
+                key={`bet-${p.id}`}
+                className="table-bet-bubble"
+                style={{
+                  position: 'absolute',
+                  ...pos,
+                  zIndex: 4,
+                  pointerEvents: 'none',
+                }}
               >
-                {/* Dealer Button Badge */}
-                {btnIndex === idx && <div className="badge-dealer">D</div>}
-                
-                {/* Small/Big Blind Badge */}
-                {sbIndex === idx && <div className="badge-blind" style={{ backgroundColor: 'var(--accent-blue)' }}>SB</div>}
-                {bbIndex === idx && <div className="badge-blind" style={{ backgroundColor: 'var(--accent-rose)' }}>BB</div>}
-
-                <span className="seat-name" title={p.name}>{p.name.split(' ')[0]}</span>
-                <span className="seat-chips">${p.chips.toFixed(2)}</span>
-                
-                {/* Cards rendering */}
-                {p.isActive && p.holeCards.length === 2 && (
-                  <div className="cards-row" style={{ height: p.isHero ? '82px' : 'auto', alignItems: 'center' }}>
-                    {renderCard(p.holeCards[0], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
-                    {renderCard(p.holeCards[1], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
-                  </div>
-                )}
-
-                {/* Show last action/state */}
-                {p.lastAction && (
-                  <div className={getActionStyleClass(p.lastAction)}>
-                    {p.lastAction}
-                  </div>
-                )}
-
-                {/* Evaluated Hand Name at Showdown */}
-                {p.handEvaluation && isWinner && (
-                  <div style={{ fontSize: '0.6rem', color: 'var(--accent-gold)', fontWeight: 'bold', textAlign: 'center', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {p.handEvaluation.name}
-                  </div>
-                )}
+                ${p.currentStreetBet}
               </div>
             );
           })}
+
+          {/* Player Seats */}
+          <div className="seats-container">
+            {players.map((p, idx) => {
+              const isTurn = activePlayerIndex === idx && isHandActive;
+              const isWinner = isPlayerWinner(idx);
+              const seatPos = getSeatPosition(idx, btnIndex);
+              const oppRange = !p.isHero ? opponentRanges[p.id] : undefined;
+              const hasHoverRange = Boolean(oppRange && oppRange.hasActed);
+
+              return (
+                <div
+                  key={p.id}
+                  className={`seat seat-${idx} ${isTurn ? 'active-turn' : ''} ${isWinner ? 'winner-highlight' : ''} ${!p.isActive && isHandActive ? 'folded' : ''} ${hasHoverRange ? 'has-range-hover' : ''}`}
+                  onMouseEnter={() => {
+                    if (!p.isHero) setHoveredSeatIdx(idx);
+                  }}
+                  onMouseLeave={() => {
+                    setHoveredSeatIdx(prev => (prev === idx ? null : prev));
+                  }}
+                >
+                  {/* Dealer Button Badge */}
+                  {btnIndex === idx && <div className="badge-dealer">D</div>}
+
+                  {/* Small/Big Blind Badge */}
+                  {sbIndex === idx && <div className="badge-blind" style={{ backgroundColor: 'var(--accent-blue)' }}>SB</div>}
+                  {bbIndex === idx && <div className="badge-blind" style={{ backgroundColor: 'var(--accent-rose)' }}>BB</div>}
+
+                  <div className="seat-header-row">
+                    <span className="seat-name" title={p.name}>{p.name.split(' ')[0]}</span>
+                    <span className={`seat-pos-badge pos-${seatPos.toLowerCase().replace('+', 'p')}`}>
+                      {seatPos}
+                    </span>
+                  </div>
+                  <span className="seat-chips">${p.chips.toFixed(2)}</span>
+
+                  {/* Cards rendering */}
+                  {p.isActive && p.holeCards.length === 2 && (
+                    <div className="cards-row" style={{ height: p.isHero ? '82px' : 'auto', alignItems: 'center' }}>
+                      {renderCard(p.holeCards[0], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
+                      {renderCard(p.holeCards[1], !(p.showCards || (debugMode && !hero.isActive)), p.isHero)}
+                    </div>
+                  )}
+
+                  {/* Last action pill */}
+                  {p.lastAction && (
+                    <div className={getActionStyleClass(p.lastAction)}>
+                      {p.lastAction}
+                    </div>
+                  )}
+
+                  {/* Evaluated Hand Name at Showdown */}
+                  {p.handEvaluation && isWinner && (
+                    <div style={{ fontSize: '0.6rem', color: 'var(--accent-gold)', fontWeight: 'bold', textAlign: 'center', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {p.handEvaluation.name}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
+
+        {/* Un-tilted Hover Range Self-Check Popover */}
+        {showPopover && hoveredEstimate && hoveredSeatIdx !== null && (
+          <OpponentRangePopover
+            estimate={hoveredEstimate}
+            debugMode={debugMode}
+            archetypeStyle={players[hoveredSeatIdx]?.profile.style}
+            anchorClass={`popover-seat-${hoveredSeatIdx}`}
+          />
+        )}
       </div>
 
       {/* Action Console Area */}
@@ -213,7 +247,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               <button
                 className="btn btn-fold"
                 onClick={() => onAction('fold')}
-                disabled={toCall === 0} // Can't fold if check is free
+                disabled={toCall === 0}
               >
                 <span>Fold</span>
                 <span className="btn-subtext">Give up cards</span>
@@ -242,10 +276,20 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             </div>
           ) : (
             <div className="table-status-bar">
-              {activePlayerIndex !== -1 ? (
-                <span>Waiting for {players[activePlayerIndex].name} to act...</span>
-              ) : (
-                <span>Dealing next street...</span>
+              <span>
+                {activePlayerIndex !== -1
+                  ? `Waiting for ${players[activePlayerIndex].name} to act...`
+                  : 'Dealing next street...'}
+              </span>
+              {!hero.isActive && (
+                <button
+                  type="button"
+                  className="btn-fast-forward"
+                  onClick={onFastForward}
+                >
+                  <FastForward size={14} />
+                  <span>Fast-Forward Hand</span>
+                </button>
               )}
             </div>
           )
@@ -261,7 +305,6 @@ export const PokerTable: React.FC<PokerTableProps> = ({
           </div>
         )}
       </div>
-
     </div>
   );
 };

@@ -4,8 +4,31 @@ import type { HandEvaluation } from './evaluator';
 import { evaluate7CardHand, compareScores } from './evaluator';
 import type { AIProfile } from './ai';
 import { makeAIDecision, getRandomAIProfile, getRandomNames, AI_PROFILES } from './ai';
+import type { SessionMemory } from './sessionMemory';
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown' | 'complete';
+export type BettingStreet = 'preflop' | 'flop' | 'turn' | 'river';
+export type PositionName = 'BTN' | 'SB' | 'BB' | 'UTG' | 'UTG+1' | 'MP1' | 'MP2' | 'CO';
+export type PositionBucket = 'early' | 'mid' | 'late' | 'blinds';
+
+export interface ActionEvent {
+  seatIndex: number;
+  playerName: string;
+  position: PositionName;
+  street: BettingStreet;
+  action: 'sb' | 'bb' | 'fold' | 'check' | 'call' | 'bet' | 'raise';
+  amount: number;
+  potBefore: number;
+  currentBetBefore: number;
+  raisesCountBefore: number;
+  raisesCountAfter: number;
+  facingToCall: number;
+  isCheckRaise: boolean;
+  isDonkBet: boolean;
+  limpersBefore: number;
+  activePlayersBefore: number;
+  playersEnteredBefore: number;
+}
 
 export interface Player {
   id: number;
@@ -54,6 +77,56 @@ export interface GameState {
   winners: number[];        // Indices of winners
   winnerDescriptions: string[]; // Hand names of winners
   handCount: number;
+  preflopAggressorId: number | null;
+  actionLog: ActionEvent[];
+  sawFlopPlayerIds: number[];
+  reachedShowdown: boolean;
+}
+
+export function getSeatPosition(seatIndex: number, btnIndex: number, tableSize = 8): PositionName {
+  const dist = (seatIndex - btnIndex + tableSize) % tableSize;
+  switch (dist) {
+    case 0: return 'BTN';
+    case 1: return 'SB';
+    case 2: return 'BB';
+    case 3: return 'UTG';
+    case 4: return 'UTG+1';
+    case 5: return 'MP1';
+    case 6: return 'MP2';
+    case 7: return 'CO';
+    default: return 'MP1';
+  }
+}
+
+export function getPositionBucket(position: PositionName): PositionBucket {
+  switch (position) {
+    case 'UTG':
+    case 'UTG+1':
+      return 'early';
+    case 'MP1':
+    case 'MP2':
+      return 'mid';
+    case 'CO':
+    case 'BTN':
+      return 'late';
+    case 'SB':
+    case 'BB':
+      return 'blinds';
+  }
+}
+
+function clonePlayer(p: Player): Player {
+  return {
+    ...p,
+    holeCards: [...p.holeCards],
+    streetBets: { ...p.streetBets },
+    streetActions: {
+      preflop: [...p.streetActions.preflop],
+      flop: [...p.streetActions.flop],
+      turn: [...p.streetActions.turn],
+      river: [...p.streetActions.river],
+    },
+  };
 }
 
 // Initial state creator
@@ -61,8 +134,8 @@ export function createInitialState(): GameState {
   const players: Player[] = [
     {
       id: 0,
-      name: "Hero (You)",
-      style: "Human",
+      name: 'Hero (You)',
+      style: 'Human',
       profile: AI_PROFILES[5], // Fallback standard profile for Hero type safety
       chips: 400,
       holeCards: [],
@@ -71,18 +144,18 @@ export function createInitialState(): GameState {
       isAllIn: false,
       currentStreetBet: 0,
       totalHandBet: 0,
-      lastAction: "",
+      lastAction: '',
       hasActed: false,
       showCards: true,
       streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
-      streetActions: { preflop: [], flop: [], turn: [], river: [] }
-    }
+      streetActions: { preflop: [], flop: [], turn: [], river: [] },
+    },
   ];
 
   // Add 7 AI players
   const randomNames = getRandomNames(7);
   for (let i = 0; i < 7; i++) {
-    const profile = getRandomAIProfile();
+    const profile = getRandomAIProfile(randomNames[i]);
     players.push({
       id: i + 1,
       name: randomNames[i],
@@ -95,11 +168,11 @@ export function createInitialState(): GameState {
       isAllIn: false,
       currentStreetBet: 0,
       totalHandBet: 0,
-      lastAction: "",
+      lastAction: '',
       hasActed: false,
       showCards: false,
       streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
-      streetActions: { preflop: [], flop: [], turn: [], river: [] }
+      streetActions: { preflop: [], flop: [], turn: [], river: [] },
     });
   }
 
@@ -119,18 +192,23 @@ export function createInitialState(): GameState {
     handHistory: ["Welcome to 4/8 Limit Texas Hold'em. Press 'Start New Hand' to begin."],
     winners: [],
     winnerDescriptions: [],
-    handCount: 0
+    handCount: 0,
+    preflopAggressorId: null,
+    actionLog: [],
+    sawFlopPlayerIds: [],
+    reachedShowdown: false,
   };
 }
 
 // Start a new hand
 export function startHand(state: GameState): GameState {
-  const nextState = { ...state };
-  nextState.handCount += 1;
-  
+  const handCount = state.handCount + 1;
+  const btnIndex = handCount > 1 ? (state.btnIndex + 1) % 8 : state.btnIndex;
+  const sbIndex = (btnIndex + 1) % 8;
+  const bbIndex = (btnIndex + 2) % 8;
+
   // Clean up players for the new hand
-  nextState.players = nextState.players.map((p) => {
-    // If player has 0 chips, auto-rebuy/top up to $400 for infinite play
+  const players: Player[] = state.players.map((p) => {
     const chips = p.chips <= 0 ? 400 : p.chips;
     return {
       ...p,
@@ -140,42 +218,25 @@ export function startHand(state: GameState): GameState {
       isAllIn: false,
       currentStreetBet: 0,
       totalHandBet: 0,
-      lastAction: "",
+      lastAction: '',
       hasActed: false,
       showCards: p.isHero,
       handEvaluation: undefined,
       streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
-      streetActions: { preflop: [], flop: [], turn: [], river: [] }
+      streetActions: { preflop: [], flop: [], turn: [], river: [] },
     };
   });
 
-  // Rotate Button
-  if (nextState.handCount > 1) {
-    nextState.btnIndex = (nextState.btnIndex + 1) % 8;
-  }
-  
-  // Set Blinds
-  nextState.sbIndex = (nextState.btnIndex + 1) % 8;
-  nextState.bbIndex = (nextState.btnIndex + 2) % 8;
-
-  // Initialize deck and shuffle
-  const rawDeck = createDeck();
-  nextState.deck = shuffleDeck(rawDeck);
-  nextState.communityCards = [];
-  nextState.pot = 0;
-  nextState.rake = 0;
-  nextState.winners = [];
-  nextState.winnerDescriptions = [];
-  nextState.currentStreet = 'preflop';
-  nextState.raisesCount = 0;
-  nextState.currentBet = 4; // BB is $4, which establishes the preflop bet target
-
+  const deck = shuffleDeck(createDeck());
+  let pot = 0;
   const history: string[] = [];
-  history.push(`=== Hand #${nextState.handCount} ===`);
-  history.push(`Dealer button is at Seat ${nextState.btnIndex} (${nextState.players[nextState.btnIndex].name})`);
+  const actionLog: ActionEvent[] = [];
+
+  history.push(`=== Hand #${handCount} ===`);
+  history.push(`Dealer button is at Seat ${btnIndex} (${players[btnIndex].name})`);
 
   // Post SB ($2)
-  const sbPlayer = nextState.players[nextState.sbIndex];
+  const sbPlayer = players[sbIndex];
   const sbAmount = Math.min(sbPlayer.chips, 2);
   sbPlayer.chips -= sbAmount;
   sbPlayer.currentStreetBet = sbAmount;
@@ -183,11 +244,32 @@ export function startHand(state: GameState): GameState {
   sbPlayer.streetActions.preflop = ['sb'];
   sbPlayer.totalHandBet = sbAmount;
   sbPlayer.lastAction = `SB $${sbAmount}`;
-  nextState.pot += sbAmount;
-  history.push(`${sbPlayer.name} posts small blind $${sbAmount}`);
+  if (sbPlayer.chips === 0) {
+    sbPlayer.isAllIn = true;
+  }
+  actionLog.push({
+    seatIndex: sbIndex,
+    playerName: sbPlayer.name,
+    position: 'SB',
+    street: 'preflop',
+    action: 'sb',
+    amount: sbAmount,
+    potBefore: pot,
+    currentBetBefore: 0,
+    raisesCountBefore: 0,
+    raisesCountAfter: 0,
+    facingToCall: 0,
+    isCheckRaise: false,
+    isDonkBet: false,
+    limpersBefore: 0,
+    activePlayersBefore: 8,
+    playersEnteredBefore: 0,
+  });
+  pot += sbAmount;
+  history.push(`${sbPlayer.name} posts small blind $${sbAmount}${sbPlayer.isAllIn ? ' (All-In)' : ''}`);
 
   // Post BB ($4)
-  const bbPlayer = nextState.players[nextState.bbIndex];
+  const bbPlayer = players[bbIndex];
   const bbAmount = Math.min(bbPlayer.chips, 4);
   bbPlayer.chips -= bbAmount;
   bbPlayer.currentStreetBet = bbAmount;
@@ -195,126 +277,299 @@ export function startHand(state: GameState): GameState {
   bbPlayer.streetActions.preflop = ['bb'];
   bbPlayer.totalHandBet = bbAmount;
   bbPlayer.lastAction = `BB $${bbAmount}`;
-  nextState.pot += bbAmount;
-  history.push(`${bbPlayer.name} posts big blind $${bbAmount}`);
+  if (bbPlayer.chips === 0) {
+    bbPlayer.isAllIn = true;
+  }
+  actionLog.push({
+    seatIndex: bbIndex,
+    playerName: bbPlayer.name,
+    position: 'BB',
+    street: 'preflop',
+    action: 'bb',
+    amount: bbAmount,
+    potBefore: pot,
+    currentBetBefore: sbAmount,
+    raisesCountBefore: 0,
+    raisesCountAfter: 0,
+    facingToCall: 0,
+    isCheckRaise: false,
+    isDonkBet: false,
+    limpersBefore: 0,
+    activePlayersBefore: 8,
+    playersEnteredBefore: 0,
+  });
+  pot += bbAmount;
+  history.push(`${bbPlayer.name} posts big blind $${bbAmount}${bbPlayer.isAllIn ? ' (All-In)' : ''}`);
 
   // Deal 2 cards to each player
   for (let round = 0; round < 2; round++) {
     for (let i = 0; i < 8; i++) {
-      const card = nextState.deck.pop()!;
-      nextState.players[i].holeCards.push(card);
+      const card = deck.pop()!;
+      players[i].holeCards.push(card);
     }
   }
 
-  // Active player starts left of Big Blind (UTG)
-  nextState.activePlayerIndex = (nextState.bbIndex + 1) % 8;
-  
-  // Set up hasActed: SB and BB have already put money in, but BB has the option to act last.
-  // We mark all players hasActed as false except SB/BB who will be prompted if others raise.
-  // Actually, to make the betting round loop logic consistent:
-  // Pre-flop, action begins at UTG. UTG has not acted.
-  nextState.players.forEach(p => p.hasActed = false);
+  // Find first active, non-all-in player left of Big Blind (UTG)
+  let activePlayerIndex = (bbIndex + 1) % 8;
+  for (let i = 0; i < 8; i++) {
+    const candidate = players[activePlayerIndex];
+    if (candidate.isActive && !candidate.isAllIn) {
+      break;
+    }
+    activePlayerIndex = (activePlayerIndex + 1) % 8;
+  }
 
-  nextState.handHistory = [...state.handHistory, ...history];
-  return nextState;
+  // Keep hand history bounded to prevent unbounded memory growth (~1200 lines ≈ 30–40 full hands)
+  const combinedHistory = [...state.handHistory, ...history];
+  const boundedHistory = combinedHistory.length > 1500
+    ? combinedHistory.slice(combinedHistory.length - 1200)
+    : combinedHistory;
+
+  return {
+    ...state,
+    players,
+    deck,
+    communityCards: [],
+    pot,
+    rake: 0,
+    btnIndex,
+    sbIndex,
+    bbIndex,
+    activePlayerIndex,
+    currentStreet: 'preflop',
+    currentBet: 4, // BB establishes the $4 preflop bet target
+    raisesCount: 0,
+    handHistory: boundedHistory,
+    winners: [],
+    winnerDescriptions: [],
+    handCount,
+    preflopAggressorId: null,
+    actionLog,
+    sawFlopPlayerIds: [],
+    reachedShowdown: false,
+  };
+}
+
+function countPreflopContext(actionLog: ActionEvent[], excludeSeatIndex: number): {
+  limpersBefore: number;
+  playersEnteredBefore: number;
+} {
+  const entered = new Set<number>();
+  const raised = new Set<number>();
+  for (const ev of actionLog) {
+    if (ev.street !== 'preflop' || ev.seatIndex === excludeSeatIndex) continue;
+    if (ev.action === 'call') {
+      entered.add(ev.seatIndex);
+    } else if (ev.action === 'raise') {
+      entered.add(ev.seatIndex);
+      raised.add(ev.seatIndex);
+    }
+  }
+  let limpersBefore = 0;
+  for (const seat of entered) {
+    if (!raised.has(seat)) limpersBefore++;
+  }
+  return { limpersBefore, playersEnteredBefore: entered.size };
 }
 
 // Process a player action
 export function processAction(state: GameState, action: 'fold' | 'call' | 'raise'): GameState {
-  const nextState = {
+  if (
+    state.currentStreet === 'showdown' ||
+    state.currentStreet === 'complete' ||
+    state.activePlayerIndex === -1
+  ) {
+    return state;
+  }
+
+  const street = state.currentStreet as BettingStreet;
+  const nextState: GameState = {
     ...state,
-    players: state.players.map(p => ({ ...p })),
-    handHistory: [...state.handHistory]
+    players: state.players.map(clonePlayer),
+    handHistory: [...state.handHistory],
+    actionLog: [...state.actionLog],
+    sawFlopPlayerIds: [...state.sawFlopPlayerIds],
   };
+
   const playerIdx = nextState.activePlayerIndex;
   const player = nextState.players[playerIdx];
-  
-  const isPreflop = nextState.currentStreet === 'preflop';
-  const isFlop = nextState.currentStreet === 'flop';
+  const position = getSeatPosition(playerIdx, nextState.btnIndex);
 
-  // Betting size for limit
+  const isPreflop = street === 'preflop';
+  const isFlop = street === 'flop';
   const limitBetSize = (isPreflop || isFlop) ? 4 : 8;
-  
-  const toCall = nextState.currentBet - player.currentStreetBet;
+
+  const potBefore = nextState.pot;
+  const currentBetBefore = nextState.currentBet;
+  const raisesCountBefore = nextState.raisesCount;
+  const toCall = Math.max(0, nextState.currentBet - player.currentStreetBet);
+  const activePlayersBefore = nextState.players.filter(p => p.isActive).length;
+  const { limpersBefore, playersEnteredBefore } = isPreflop
+    ? countPreflopContext(nextState.actionLog, playerIdx)
+    : { limpersBefore: 0, playersEnteredBefore: 0 };
+
   const history = nextState.handHistory;
 
-  if (action === 'fold') {
+  // Guard: a raise request when player doesn't have more chips than toCall becomes an all-in call;
+  // also a raise request when capped becomes a call.
+  let effectiveAction: 'fold' | 'call' | 'raise' = action;
+  if (effectiveAction === 'raise' && (player.chips <= toCall || nextState.raisesCount >= 4)) {
+    effectiveAction = 'call';
+  }
+
+  if (effectiveAction === 'fold') {
     player.isActive = false;
     player.lastAction = 'Fold';
     player.hasActed = true;
-    player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('fold');
+    player.streetActions[street].push('fold');
     history.push(`${player.name} folds`);
-  } 
-  else if (action === 'call') {
+
+    nextState.actionLog.push({
+      seatIndex: playerIdx,
+      playerName: player.name,
+      position,
+      street,
+      action: 'fold',
+      amount: 0,
+      potBefore,
+      currentBetBefore,
+      raisesCountBefore,
+      raisesCountAfter: nextState.raisesCount,
+      facingToCall: toCall,
+      isCheckRaise: false,
+      isDonkBet: false,
+      limpersBefore,
+      activePlayersBefore,
+      playersEnteredBefore,
+    });
+  } else if (effectiveAction === 'call') {
     const callAmount = Math.min(player.chips, toCall);
     player.chips -= callAmount;
     player.currentStreetBet += callAmount;
-    player.streetBets[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'] = 
-      (player.streetBets[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'] || 0) + callAmount;
+    player.streetBets[street] += callAmount;
     player.totalHandBet += callAmount;
     nextState.pot += callAmount;
-    
-    if (callAmount === 0) {
+
+    const actionType: 'check' | 'call' = callAmount === 0 ? 'check' : 'call';
+    if (actionType === 'check') {
       player.lastAction = 'Check';
-      player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('check');
+      player.streetActions[street].push('check');
       history.push(`${player.name} checks`);
     } else {
       player.lastAction = `Call $${callAmount}`;
-      player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('call');
+      player.streetActions[street].push('call');
       history.push(`${player.name} calls $${callAmount}`);
     }
-    
-    player.hasActed = true;
-    if (player.chips === 0) {
-      player.isAllIn = true;
-      history.push(`${player.name} is All-In!`);
-    }
-  } 
-  else if (action === 'raise') {
-    // In limit poker, a raise adds a fixed betting increment (limitBetSize)
-    // The target bet becomes: currentBet + limitBetSize
-    const newBet = nextState.currentBet + limitBetSize;
-    const addedAmount = newBet - player.currentStreetBet;
-    const actualAdded = Math.min(player.chips, addedAmount);
-    
-    player.chips -= actualAdded;
-    player.currentStreetBet += actualAdded;
-    player.streetBets[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'] = 
-      (player.streetBets[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'] || 0) + actualAdded;
-    player.totalHandBet += actualAdded;
-    nextState.pot += actualAdded;
-    
-    nextState.currentBet = newBet;
-    nextState.raisesCount += 1;
-    
-    if (nextState.raisesCount === 1 && toCall === 0) {
-      player.lastAction = `Bet $${limitBetSize}`;
-      player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('bet');
-      history.push(`${player.name} bets $${limitBetSize}`);
-    } else if (nextState.raisesCount >= 4) {
-      player.lastAction = `Cap $${newBet}`;
-      player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('raise');
-      history.push(`${player.name} raises to $${newBet} (Capped)`);
-    } else {
-      player.lastAction = `Raise $${newBet}`;
-      player.streetActions[nextState.currentStreet as 'preflop'|'flop'|'turn'|'river'].push('raise');
-      history.push(`${player.name} raises to $${newBet}`);
-    }
-    
+
     player.hasActed = true;
     if (player.chips === 0) {
       player.isAllIn = true;
       history.push(`${player.name} is All-In!`);
     }
 
-    // Reset 'hasActed' for all other active, non-all-in players since the bet has been raised
-    nextState.players = nextState.players.map((p, idx) => {
-      if (idx === playerIdx) return p;
-      if (p.isActive && !p.isAllIn) {
-        return { ...p, hasActed: false };
-      }
-      return p;
+    nextState.actionLog.push({
+      seatIndex: playerIdx,
+      playerName: player.name,
+      position,
+      street,
+      action: actionType,
+      amount: callAmount,
+      potBefore,
+      currentBetBefore,
+      raisesCountBefore,
+      raisesCountAfter: nextState.raisesCount,
+      facingToCall: toCall,
+      isCheckRaise: false,
+      isDonkBet: false,
+      limpersBefore,
+      activePlayersBefore,
+      playersEnteredBefore,
     });
+  } else {
+    // Raise / Bet
+    const targetBet = nextState.currentBet + limitBetSize;
+    const neededAmount = targetBet - player.currentStreetBet;
+    const actualAdded = Math.min(player.chips, neededAmount);
+    const actualNewBet = player.currentStreetBet + actualAdded;
+
+    const isCheckRaise = !isPreflop && toCall > 0 && player.streetActions[street].includes('check');
+    const pfaPlayer = nextState.preflopAggressorId !== null
+      ? nextState.players[nextState.preflopAggressorId]
+      : null;
+    const isDonkBet = !isPreflop &&
+      toCall === 0 &&
+      nextState.raisesCount === 0 &&
+      nextState.preflopAggressorId !== null &&
+      nextState.preflopAggressorId !== playerIdx &&
+      Boolean(pfaPlayer && pfaPlayer.isActive && !pfaPlayer.hasActed);
+
+    player.chips -= actualAdded;
+    player.currentStreetBet = actualNewBet;
+    player.streetBets[street] += actualAdded;
+    player.totalHandBet += actualAdded;
+    nextState.pot += actualAdded;
+
+    const didIncreaseBet = actualNewBet > nextState.currentBet;
+    if (didIncreaseBet) {
+      nextState.currentBet = actualNewBet;
+      nextState.raisesCount += 1;
+      if (isPreflop) {
+        nextState.preflopAggressorId = playerIdx;
+      }
+    }
+
+    const isOpeningBet = nextState.raisesCount === 1 && toCall === 0;
+    const eventAction: 'bet' | 'raise' = isOpeningBet ? 'bet' : 'raise';
+
+    if (isOpeningBet) {
+      player.lastAction = `Bet $${actualNewBet}`;
+      player.streetActions[street].push('bet');
+      history.push(`${player.name} bets $${actualNewBet}${isDonkBet ? ' (Donk)' : ''}`);
+    } else if (nextState.raisesCount >= 4) {
+      player.lastAction = `Cap $${actualNewBet}`;
+      player.streetActions[street].push('raise');
+      history.push(`${player.name} raises to $${actualNewBet} (Capped)`);
+    } else {
+      player.lastAction = `Raise $${actualNewBet}`;
+      player.streetActions[street].push('raise');
+      history.push(`${player.name} raises to $${actualNewBet}${isCheckRaise ? ' (Check-Raise)' : ''}`);
+    }
+
+    player.hasActed = true;
+    if (player.chips === 0) {
+      player.isAllIn = true;
+      history.push(`${player.name} is All-In!`);
+    }
+
+    nextState.actionLog.push({
+      seatIndex: playerIdx,
+      playerName: player.name,
+      position,
+      street,
+      action: eventAction,
+      amount: actualAdded,
+      potBefore,
+      currentBetBefore,
+      raisesCountBefore,
+      raisesCountAfter: nextState.raisesCount,
+      facingToCall: toCall,
+      isCheckRaise,
+      isDonkBet,
+      limpersBefore,
+      activePlayersBefore,
+      playersEnteredBefore,
+    });
+
+    // Reset 'hasActed' for all other active, non-all-in players since the bet has been raised
+    if (didIncreaseBet) {
+      nextState.players = nextState.players.map((p, idx) => {
+        if (idx === playerIdx) return p;
+        if (p.isActive && !p.isAllIn) {
+          return { ...p, hasActed: false };
+        }
+        return p;
+      });
+    }
   }
 
   nextState.players[playerIdx] = player;
@@ -329,8 +584,7 @@ export function processAction(state: GameState, action: 'fold' | 'call' | 'raise
   // Find next player to act
   let nextPlayerIdx = (playerIdx + 1) % 8;
   let found = false;
-  
-  // Loop to find the next active player who needs to act
+
   for (let i = 0; i < 8; i++) {
     const p = nextState.players[nextPlayerIdx];
     if (p.isActive && !p.isAllIn && !p.hasActed) {
@@ -341,19 +595,22 @@ export function processAction(state: GameState, action: 'fold' | 'call' | 'raise
   }
 
   if (found) {
+    // Edge case: only 1 non-all-in active player remains and they already matched currentBet
+    const activeNonAllIn = nextState.players.filter(p => p.isActive && !p.isAllIn);
+    if (activeNonAllIn.length <= 1 && activeNonAllIn.every(p => p.currentStreetBet >= nextState.currentBet)) {
+      return advanceStreet(nextState);
+    }
     nextState.activePlayerIndex = nextPlayerIdx;
     return nextState;
   }
 
   // If no more players need to act, check if all active, non-all-in players have matched the current bet
   const activeNonAllIn = nextState.players.filter(p => p.isActive && !p.isAllIn);
-  const allMatched = activeNonAllIn.every(p => p.currentStreetBet === nextState.currentBet);
-  
+  const allMatched = activeNonAllIn.every(p => p.currentStreetBet >= nextState.currentBet);
+
   if (allMatched) {
-    // Betting round is complete! Go to next street
     return advanceStreet(nextState);
   } else {
-    // If not all matched, find the first one clockwise who has not matched and make them act
     let findMatchIdx = (playerIdx + 1) % 8;
     for (let i = 0; i < 8; i++) {
       const p = nextState.players[findMatchIdx];
@@ -370,12 +627,14 @@ export function processAction(state: GameState, action: 'fold' | 'call' | 'raise
 
 // Advance to the next street
 function advanceStreet(state: GameState): GameState {
-  const nextState = {
+  const nextState: GameState = {
     ...state,
     deck: [...state.deck],
     communityCards: [...state.communityCards],
-    players: state.players.map(p => ({ ...p })),
-    handHistory: [...state.handHistory]
+    players: state.players.map(clonePlayer),
+    handHistory: [...state.handHistory],
+    actionLog: [...state.actionLog],
+    sawFlopPlayerIds: [...state.sawFlopPlayerIds],
   };
   const history = nextState.handHistory;
 
@@ -383,14 +642,17 @@ function advanceStreet(state: GameState): GameState {
   nextState.players = nextState.players.map(p => ({
     ...p,
     currentStreetBet: 0,
-    lastAction: p.isActive ? (p.isAllIn ? "All-In" : "") : "Fold",
-    hasActed: false
+    lastAction: p.isActive ? (p.isAllIn ? 'All-In' : '') : 'Fold',
+    hasActed: false,
   }));
 
   nextState.currentBet = 0;
   nextState.raisesCount = 0;
 
   if (nextState.currentStreet === 'preflop') {
+    // Record exact players who saw the flop
+    nextState.sawFlopPlayerIds = nextState.players.filter(p => p.isActive).map(p => p.id);
+
     // Burn 1, Deal Flop (3 cards)
     nextState.deck.pop(); // burn
     const flop1 = nextState.deck.pop()!;
@@ -399,46 +661,27 @@ function advanceStreet(state: GameState): GameState {
     nextState.communityCards = [flop1, flop2, flop3];
     nextState.currentStreet = 'flop';
     history.push(`--- Flop --- [${cardToString(flop1)}] [${cardToString(flop2)}] [${cardToString(flop3)}]`);
-  } 
-  else if (nextState.currentStreet === 'flop') {
-    // Burn 1, Deal Turn (1 card)
+  } else if (nextState.currentStreet === 'flop') {
     nextState.deck.pop(); // burn
     const turn = nextState.deck.pop()!;
     nextState.communityCards = [...nextState.communityCards, turn];
     nextState.currentStreet = 'turn';
     history.push(`--- Turn --- [${cardToString(turn)}]`);
-  } 
-  else if (nextState.currentStreet === 'turn') {
-    // Burn 1, Deal River (1 card)
+  } else if (nextState.currentStreet === 'turn') {
     nextState.deck.pop(); // burn
     const river = nextState.deck.pop()!;
     nextState.communityCards = [...nextState.communityCards, river];
     nextState.currentStreet = 'river';
     history.push(`--- River --- [${cardToString(river)}]`);
-  } 
-  else if (nextState.currentStreet === 'river') {
-    // Go to showdown
+  } else if (nextState.currentStreet === 'river') {
     nextState.currentStreet = 'showdown';
     return runShowdown(nextState);
   }
 
-  // First active player left of BTN starts the post-flop action
-  let activeIdx = (nextState.btnIndex + 1) % 8;
-  let found = false;
-  for (let i = 0; i < 8; i++) {
-    const p = nextState.players[activeIdx];
-    if (p.isActive && !p.isAllIn) {
-      found = true;
-      break;
-    }
-    activeIdx = (activeIdx + 1) % 8;
-  }
-
-  if (found) {
-    nextState.activePlayerIndex = activeIdx;
-  } else {
-    // If everyone is all-in, deal remaining community cards and go to showdown
-    history.push("All active players are all-in. Dealing out the rest of the board...");
+  // Need at least 2 active non-all-in players to have further betting
+  const activeNonAllInCount = nextState.players.filter(p => p.isActive && !p.isAllIn).length;
+  if (activeNonAllInCount <= 1) {
+    history.push('All active players are all-in. Dealing out the rest of the board...');
     while (nextState.communityCards.length < 5) {
       nextState.deck.pop(); // burn
       const card = nextState.deck.pop()!;
@@ -448,38 +691,51 @@ function advanceStreet(state: GameState): GameState {
     return runShowdown(nextState);
   }
 
+  // First active non-all-in player left of BTN starts post-flop action
+  let activeIdx = (nextState.btnIndex + 1) % 8;
+  for (let i = 0; i < 8; i++) {
+    const p = nextState.players[activeIdx];
+    if (p.isActive && !p.isAllIn) {
+      nextState.activePlayerIndex = activeIdx;
+      break;
+    }
+    activeIdx = (activeIdx + 1) % 8;
+  }
+
   nextState.handHistory = history;
   return nextState;
 }
 
 // End hand early because everyone except one folded
 function endHandEarly(state: GameState): GameState {
-  const nextState = {
+  const nextState: GameState = {
     ...state,
-    players: state.players.map(p => ({ ...p })),
-    handHistory: [...state.handHistory]
+    players: state.players.map(clonePlayer),
+    handHistory: [...state.handHistory],
+    actionLog: [...state.actionLog],
+    sawFlopPlayerIds: [...state.sawFlopPlayerIds],
   };
   const winnerIdx = nextState.players.findIndex(p => p.isActive);
   const winner = nextState.players[winnerIdx];
   const history = nextState.handHistory;
 
   // Calculate Rake: "No Flop No Drop" rule
-  // If we ended pre-flop, rake is $0. Otherwise, 10% capped at $4.
   let rakeAmount = 0;
   if (nextState.currentStreet !== 'preflop') {
-    rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0); // round to nearest 10c, max $4
+    rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0);
   }
-  
+
   const netPot = nextState.pot - rakeAmount;
   winner.chips += netPot;
   nextState.rake = rakeAmount;
   nextState.winners = [winnerIdx];
-  nextState.winnerDescriptions = ["Everyone else folded"];
+  nextState.winnerDescriptions = ['Everyone else folded'];
   nextState.currentStreet = 'complete';
   nextState.activePlayerIndex = -1;
+  nextState.reachedShowdown = false;
 
   history.push(`${winner.name} wins $${netPot.toFixed(2)} (uncontested). Rake: $${rakeAmount.toFixed(2)}.`);
-  
+
   nextState.players[winnerIdx] = winner;
   nextState.handHistory = history;
   return nextState;
@@ -487,42 +743,42 @@ function endHandEarly(state: GameState): GameState {
 
 // Showdown evaluation
 function runShowdown(state: GameState): GameState {
-  const nextState = {
+  const nextState: GameState = {
     ...state,
-    players: state.players.map(p => ({ ...p })),
-    handHistory: [...state.handHistory]
+    players: state.players.map(clonePlayer),
+    handHistory: [...state.handHistory],
+    actionLog: [...state.actionLog],
+    sawFlopPlayerIds: [...state.sawFlopPlayerIds],
   };
   const history = nextState.handHistory;
-  
-  history.push("--- Showdown ---");
 
-  // Evaluate hands for all active players
-  const activePlayers = nextState.players.map((p, idx) => {
-    if (!p.isActive) return null;
-    const handEval = evaluate7CardHand(p.holeCards, nextState.communityCards);
-    return { idx, player: p, handEval };
-  }).filter((x): x is { idx: number; player: Player; handEval: HandEvaluation } => x !== null);
+  history.push('--- Showdown ---');
 
-  // Show active players' cards in UI
+  const activePlayers = nextState.players
+    .map((p, idx) => {
+      if (!p.isActive) return null;
+      const handEval = evaluate7CardHand(p.holeCards, nextState.communityCards);
+      return { idx, player: p, handEval };
+    })
+    .filter((x): x is { idx: number; player: Player; handEval: HandEvaluation } => x !== null);
+
   nextState.players = nextState.players.map((p, idx) => {
     if (p.isActive) {
       return {
         ...p,
         showCards: true,
-        handEvaluation: activePlayers.find(ap => ap.idx === idx)?.handEval
+        handEvaluation: activePlayers.find(ap => ap.idx === idx)?.handEval,
       };
     }
     return p;
   });
 
-  // Log what everyone holds
   for (const ap of activePlayers) {
     const cardStr1 = cardToString(ap.player.holeCards[0]);
     const cardStr2 = cardToString(ap.player.holeCards[1]);
     history.push(`${ap.player.name} shows [${cardStr1}] [${cardStr2}] (${ap.handEval.name})`);
   }
 
-  // Find the winning score(s)
   let bestEval = activePlayers[0].handEval;
   let winners = [activePlayers[0].idx];
 
@@ -536,13 +792,10 @@ function runShowdown(state: GameState): GameState {
     }
   }
 
-  // Rake: 10% of total pot, max $4
-  const rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0); // round to nearest 10c, max $4
+  const rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0);
   const netPot = nextState.pot - rakeAmount;
-  
-  // Award pot (split if multiple winners)
   const share = Math.round((netPot / winners.length) * 100) / 100;
-  
+
   nextState.winners = winners;
   nextState.rake = rakeAmount;
   nextState.winnerDescriptions = winners.map(wIdx => {
@@ -551,23 +804,30 @@ function runShowdown(state: GameState): GameState {
   });
 
   for (const wIdx of winners) {
-    const winnerPlayer = { ...nextState.players[wIdx] };
+    const winnerPlayer = clonePlayer(nextState.players[wIdx]);
     winnerPlayer.chips += share;
     nextState.players[wIdx] = winnerPlayer;
     history.push(`${winnerPlayer.name} wins $${share.toFixed(2)} with ${bestEval.name}`);
   }
 
-  history.push(`Total Pot: $${nextState.pot.toFixed(2)}, Rake collected: $${rakeAmount.toFixed(2)}, Net Distributed: $${netPot.toFixed(2)}`);
+  history.push(
+    `Total Pot: $${nextState.pot.toFixed(2)}, Rake collected: $${rakeAmount.toFixed(2)}, Net Distributed: $${netPot.toFixed(2)}`
+  );
 
   nextState.currentStreet = 'complete';
   nextState.activePlayerIndex = -1;
+  nextState.reachedShowdown = true;
   nextState.handHistory = history;
 
   return nextState;
 }
 
 // Trigger AI player action
-export function triggerAIAction(state: GameState, historyAwarenessScale: number = 1.0): GameState {
+export function triggerAIAction(
+  state: GameState,
+  historyAwarenessScale: number = 1.0,
+  sessionMemory?: SessionMemory
+): GameState {
   const activeIdx = state.activePlayerIndex;
   if (activeIdx === -1 || state.currentStreet === 'showdown' || state.currentStreet === 'complete') {
     return state;
@@ -575,23 +835,19 @@ export function triggerAIAction(state: GameState, historyAwarenessScale: number 
 
   const activePlayer = state.players[activeIdx];
   if (activePlayer.isHero) {
-    return state; // Do nothing, wait for human input
+    return state; // Wait for human input
   }
 
-  // Get AI Profile
-  const profile = activePlayer.profile;
-
-  const toCall = state.currentBet - activePlayer.currentStreetBet;
+  const toCall = Math.max(0, state.currentBet - activePlayer.currentStreetBet);
   const isPreflop = state.currentStreet === 'preflop';
   const isFlop = state.currentStreet === 'flop';
   const minBetSize = (isPreflop || isFlop) ? 4 : 8;
 
-  // Let AI decide action
   const decision = makeAIDecision({
-    profile,
+    profile: activePlayer.profile,
     holeCards: activePlayer.holeCards,
     communityCards: state.communityCards,
-    street: state.currentStreet as 'preflop' | 'flop' | 'turn' | 'river',
+    street: state.currentStreet as BettingStreet,
     toCall,
     currentBet: state.currentBet,
     raisesCount: state.raisesCount,
@@ -600,8 +856,34 @@ export function triggerAIAction(state: GameState, historyAwarenessScale: number 
     potSize: state.pot,
     minRaise: minBetSize,
     players: state.players,
-    historyAwarenessScale
+    historyAwarenessScale,
+    preflopAggressorId: state.preflopAggressorId,
+    actionLog: state.actionLog,
+    sessionMemory,
   });
 
   return processAction(state, decision);
+}
+
+/**
+ * Synchronously resolves all remaining AI turns until the hand completes
+ * (or until it becomes Hero's turn, if Hero is still active).
+ */
+export function fastForwardHand(
+  state: GameState,
+  historyAwarenessScale: number = 1.0,
+  sessionMemory?: SessionMemory
+): GameState {
+  let current = state;
+  let guard = 0;
+  while (
+    current.currentStreet !== 'complete' &&
+    current.activePlayerIndex !== -1 &&
+    !current.players[current.activePlayerIndex].isHero &&
+    guard < 250
+  ) {
+    current = triggerAIAction(current, historyAwarenessScale, sessionMemory);
+    guard++;
+  }
+  return current;
 }

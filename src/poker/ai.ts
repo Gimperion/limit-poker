@@ -1,8 +1,10 @@
-import type { Card, Rank, Suit } from './deck';
-import { HandRankType, evaluate7CardHand } from './evaluator';
+import type { Card, Rank } from './deck';
+import { HandRankType } from './evaluator';
 import type { HandEvaluation } from './evaluator';
-import type { Player } from './gameEngine';
-
+import type { ActionEvent, BettingStreet, Player } from './gameEngine';
+import { analyzePostFlopHand } from './handAnalysis';
+import type { SessionMemory } from './sessionMemory';
+import { getPlayerObservedRates } from './sessionMemory';
 
 export interface AIProfile {
   name: string;
@@ -17,7 +19,7 @@ export interface AIProfile {
 
 export const AI_PROFILES: AIProfile[] = [
   {
-    name: "Shark Sam",
+    name: 'Shark Sam',
     style: 'TAG',
     isPositionAware: true,
     baseChenThreshold: 5.0,
@@ -27,7 +29,7 @@ export const AI_PROFILES: AIProfile[] = [
     historyAwareness: 0.90,
   },
   {
-    name: "Maniac Mike",
+    name: 'Maniac Mike',
     style: 'LAG',
     isPositionAware: false,
     baseChenThreshold: 3.0,
@@ -37,17 +39,17 @@ export const AI_PROFILES: AIProfile[] = [
     historyAwareness: 0.20,
   },
   {
-    name: "Calling Station Carl",
+    name: 'Calling Station Carl',
     style: 'LP',
     isPositionAware: false,
     baseChenThreshold: 3.0,
-    raiseChenThreshold: 11.0, // Rarely raises
+    raiseChenThreshold: 11.0,
     randomnessFactor: 1.0,
     postFlopAggression: 0.15,
     historyAwareness: 0.20,
   },
   {
-    name: "Rock Rocky",
+    name: 'Rock Rocky',
     style: 'NIT',
     isPositionAware: true,
     baseChenThreshold: 7.5,
@@ -57,17 +59,17 @@ export const AI_PROFILES: AIProfile[] = [
     historyAwareness: 0.70,
   },
   {
-    name: "Position Pete",
+    name: 'Position Pete',
     style: 'TAG',
     isPositionAware: true,
-    baseChenThreshold: 4.5, // Modified heavily by position
+    baseChenThreshold: 4.5,
     raiseChenThreshold: 8.0,
     randomnessFactor: 1.0,
     postFlopAggression: 0.80,
     historyAwareness: 0.80,
   },
   {
-    name: "Normal Ned",
+    name: 'Normal Ned',
     style: 'STANDARD',
     isPositionAware: true,
     baseChenThreshold: 4.0,
@@ -75,9 +77,18 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.2,
     postFlopAggression: 0.50,
     historyAwareness: 0.40,
-  }
+  },
 ];
 
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function sigmoid(x: number): number {
+  if (x >= 12) return 0.99999;
+  if (x <= -12) return 0.00001;
+  return 1 / (1 + Math.exp(-x));
+}
 
 // Compute Chen Formula Score (0 - 20 range)
 export function calculateChenScore(cards: Card[]): number {
@@ -90,7 +101,7 @@ export function calculateChenScore(cards: Card[]): number {
   const r2 = Math.min(c1.rank, c2.rank) as Rank;
 
   // 1. High card score
-  let score = 0;
+  let score: number;
   if (r1 === 14) score = 10;
   else if (r1 === 13) score = 8;
   else if (r1 === 12) score = 7;
@@ -113,15 +124,13 @@ export function calculateChenScore(cards: Card[]): number {
   // 4. Closeness (Gaps)
   if (!isPair) {
     const gap = r1 - r2 - 1;
-    if (gap === 0) {
-      score += 0; // Connected
-    } else if (gap === 1) {
+    if (gap === 1) {
       score -= 1;
     } else if (gap === 2) {
       score -= 2;
     } else if (gap === 3) {
       score -= 4;
-    } else {
+    } else if (gap >= 4) {
       score -= 5;
     }
 
@@ -137,273 +146,308 @@ export function calculateChenScore(cards: Card[]): number {
 // Get position modifier for a seat relative to the dealer button (BTN)
 // Positive means tighter (needs better cards), Negative means looser (can play worse cards)
 export function getPositionModifier(seatIndex: number, btnIndex: number, tableSize = 8): number {
-  // Distance clockwise from BTN
   const dist = (seatIndex - btnIndex + tableSize) % tableSize;
 
-  if (dist === 0) return -1.5;      // BTN: Late Position, very loose
-  if (dist === 7) return -1.0;      // Cutoff: Late Position, loose
-  if (dist === 1) return 0.5;       // SB: Blinds, slightly tighter (acts out of position postflop)
-  if (dist === 2) return 0.0;       // BB: Blinds, neutral (already posted BB)
-  if (dist === 3) return 1.5;       // UTG: Early Position, very tight
-  if (dist === 4) return 1.0;       // UTG+1: Early Position, tight
-  if (dist === 5) return 0.5;       // MP1: Middle Position, standard/slightly tight
-  if (dist === 6) return 0.0;       // MP2: Middle Position, standard
+  if (dist === 0) return -1.6; // BTN
+  if (dist === 7) return -1.1; // CO
+  if (dist === 1) return 0.3;  // SB
+  if (dist === 2) return -0.3; // BB (already has $4 in)
+  if (dist === 3) return 1.8;  // UTG
+  if (dist === 4) return 1.2;  // UTG+1
+  if (dist === 5) return 0.5;  // MP1
+  if (dist === 6) return -0.2; // MP2
 
   return 0;
 }
 
-// Helper to analyze board danger (straight/flush threats)
-export function analyzeBoardDanger(communityCards: Card[]): {
-  fourToFlush: boolean;
-  fourToStraight: boolean;
-} {
-  if (communityCards.length < 4) {
-    return { fourToFlush: false, fourToStraight: false };
-  }
+/**
+ * Computes multi-way drawing boost or domination risk adjustment (in Chen-score points)
+ * for a 2-card hand in a specific preflop Limit Hold'em context.
+ */
+function getPreflopHandContextBonus(
+  cards: Card[],
+  limpersBefore: number,
+  raisesCount: number,
+  playersEnteredBefore: number
+): number {
+  if (cards.length !== 2) return 0;
+  const r1 = Math.max(cards[0].rank, cards[1].rank);
+  const r2 = Math.min(cards[0].rank, cards[1].rank);
+  const isPair = r1 === r2;
+  const isSuited = cards[0].suit === cards[1].suit;
+  const gap = isPair ? 0 : r1 - r2 - 1;
 
-  // 1. Check 4 to a flush on the board
-  const suitCounts: Record<string, number> = { H: 0, D: 0, C: 0, S: 0 };
-  for (const c of communityCards) {
-    suitCounts[c.suit] = (suitCounts[c.suit] || 0) + 1;
-  }
-  const fourToFlush = Object.values(suitCounts).some(count => count >= 4);
+  let bonus = 0;
 
-  // 2. Check 4 to a straight on the board
-  const ranks = Array.from(new Set(communityCards.map(c => c.rank))).sort((a, b) => a - b);
-  let fourToStraight = false;
-
-  // Include Ace as 1 for straight checks
-  const ranksWithAce: number[] = [...ranks];
-  if (ranksWithAce.includes(14)) {
-    ranksWithAce.unshift(1);
-  }
-
-  // A 4-card straight on the board means 4 ranks with a span of 3 or 4
-  // (e.g. 3-4-5-7 has span 7-3 = 4, missing 6: 4 ranks in span of 5)
-  // (e.g. 3-4-5-6 has span 6-3 = 3, open ended: 4 ranks in span of 4)
-  for (let i = 0; i <= ranksWithAce.length - 4; i++) {
-    const sub = ranksWithAce.slice(i, i + 4);
-    const span = sub[3] - sub[0];
-    if (span <= 4) {
-      fourToStraight = true;
-      break;
+  // Multi-way limped or multi-way raised pots boost drawing hands (small pairs, suited aces/kings, suited connectors)
+  if (limpersBefore >= 1 || playersEnteredBefore >= 2) {
+    const multiFactor = Math.min(3, limpersBefore + (playersEnteredBefore >= 2 ? 0.5 : 0));
+    if (isPair && r1 <= 8) {
+      // Set-mining gold in 4/8 Limit multi-way pots
+      bonus += 0.85 * multiFactor;
+    } else if (isSuited && r1 === 14 && r2 <= 9) {
+      // Suited wheel/rag aces love multi-way pots (nut flush draws)
+      bonus += 0.75 * multiFactor;
+    } else if (isSuited && r1 === 13 && r2 <= 9) {
+      bonus += 0.50 * multiFactor;
+    } else if (isSuited && gap <= 1 && r2 >= 4) {
+      // Suited connectors & 1-gappers (e.g., 76s, 98s, J9s, T8s)
+      bonus += 0.85 * multiFactor;
+    } else if (isSuited && gap === 2 && r2 >= 5) {
+      bonus += 0.40 * multiFactor;
     }
   }
 
-  return { fourToFlush, fourToStraight };
+  // Domination penalty for offsuit weak-kicker broadways/aces facing a raise
+  if (raisesCount >= 1 && !isPair && !isSuited) {
+    if ((r1 === 14 && r2 <= 10) || (r1 === 13 && r2 <= 10) || (r1 === 12 && r2 <= 10) || (r1 === 11 && r2 <= 9)) {
+      bonus -= raisesCount >= 2 ? 2.4 : 1.3;
+    }
+  }
+
+  return bonus;
 }
 
-// Post-flop Hand Strength Score (0 to 100)
+export interface PreflopProbabilityParams {
+  profile: AIProfile;
+  holeCards: Card[];
+  seatIndex: number;
+  btnIndex: number;
+  toCall: number;
+  raisesCount: number;
+  potSize: number;
+  limpersBefore: number;
+  playersEnteredBefore: number;
+}
+
+export interface ActionProbabilities {
+  fold: number;
+  call: number;
+  raise: number;
+}
+
+/**
+ * Pure, deterministic preflop action probability model shared between live AI
+ * decision-making (`makeAIDecision`) and the preflop opponent range estimator
+ * (`rangeEstimator.ts`), ensuring 100% consistency between play and hover ranges.
+ */
+export function getPreflopActionProbabilities(params: PreflopProbabilityParams): ActionProbabilities {
+  const {
+    profile,
+    holeCards,
+    seatIndex,
+    btnIndex,
+    toCall,
+    raisesCount,
+    potSize,
+    limpersBefore,
+    playersEnteredBefore,
+  } = params;
+
+  const isCapped = raisesCount >= 4;
+  const rawChen = calculateChenScore(holeCards);
+  const contextBonus = getPreflopHandContextBonus(
+    holeCards,
+    limpersBefore,
+    raisesCount,
+    playersEnteredBefore
+  );
+  const effectiveScore = rawChen + contextBonus;
+
+  const posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
+
+  // Calibrated baseline shifts to align Chen scores with realistic 8-handed 4/8 Limit frequencies
+  const callShift = -0.35;
+  const raiseShift = -0.75;
+  let callThreshold = profile.baseChenThreshold + callShift + posMod;
+  let raiseThreshold = profile.raiseChenThreshold + raiseShift + posMod;
+
+  // Archetype PFR-to-VPIP discipline: TAGs raise most hands they enter; STANDARD live 4/8 regs limp more
+  if (profile.style === 'TAG') {
+    callThreshold += 0.35;
+    raiseThreshold -= 1.45;
+  } else if (profile.style === 'STANDARD') {
+    raiseThreshold += 0.65;
+  } else if (profile.style === 'NIT') {
+    raiseThreshold -= 0.75;
+  }
+
+  // Slight tightening for offsuit non-drawing hands in already crowded pots (handled alongside drawing boost)
+  if (playersEnteredBefore > 0) {
+    callThreshold += Math.min(3, playersEnteredBefore) * 0.12;
+    raiseThreshold += Math.min(3, playersEnteredBefore) * 0.25;
+  }
+
+  // Action facing us
+  if (raisesCount >= 1) {
+    // Facing an open raise
+    callThreshold += 1.4;
+    raiseThreshold += 2.0;
+  }
+  if (raisesCount >= 2) {
+    // Facing a 3-bet or cap
+    callThreshold += 1.7;
+    raiseThreshold += 2.8;
+  }
+  if (toCall >= 8) {
+    // Cold-calling 2+ bets is tighter than completing 1 bet
+    callThreshold += 0.9;
+  }
+
+  // Pot odds modifier when facing a bet
+  if (toCall > 0) {
+    const potRatio = Math.max(0.5, potSize / toCall);
+    // Benchmark against 2.2:1 preflop odds so standard opens aren't artificially penalized
+    // while multi-way limped / BB defense pots (4:1 to 9:1) get realistic looseness.
+    const oddsMod = Math.log2(potRatio / 2.2) * 0.85;
+    callThreshold -= clamp(oddsMod, -1.0, 2.4);
+  }
+
+  // Soft probabilistic cutoffs via logistic sigmoid (eliminates mechanical cliffs)
+  const temp = Math.max(0.55, profile.randomnessFactor * 0.72);
+
+  let pContinue = toCall === 0 ? 1.0 : sigmoid((effectiveScore - callThreshold) / temp);
+  let pRaiseRaw = isCapped ? 0 : sigmoid((effectiveScore - raiseThreshold) / temp);
+
+  // Calling stations (LP) rarely raise preflop except true premiums
+  if (profile.style === 'LP' && rawChen < 11) {
+    pRaiseRaw *= 0.35;
+  }
+
+  // When continuing is free (BB option), raise probability is bounded cleanly
+  const pRaise = clamp(Math.min(pContinue, pRaiseRaw), 0, 1);
+  if (toCall === 0) {
+    pContinue = 1.0;
+  }
+  const pCall = Math.max(0, pContinue - pRaise);
+  const pFold = Math.max(0, 1 - pContinue);
+
+  // Normalize to sum to 1.0
+  const total = pFold + pCall + pRaise;
+  return {
+    fold: pFold / total,
+    call: pCall / total,
+    raise: pRaise / total,
+  };
+}
+
+// Backwards-compatible wrapper around analyzePostFlopHand
 export function calculatePostFlopStrength(
   holeCards: Card[],
   communityCards: Card[]
 ): { strength: number; handEval: HandEvaluation } {
-  const handEval = evaluate7CardHand(holeCards, communityCards);
-  const boardRanks = communityCards.map(c => c.rank).sort((a, b) => b - a);
-  const highestBoardRank = boardRanks[0] || 0;
-
-  let strength = 0;
-
-  switch (handEval.type) {
-    case HandRankType.StraightFlush:
-      strength = 95 + (handEval.score[1] / 14) * 5;
-      break;
-    case HandRankType.FourOfAKind:
-      strength = 90 + (handEval.score[1] / 14) * 4 + (handEval.score[2] / 14);
-      break;
-    case HandRankType.FullHouse:
-      strength = 80 + (handEval.score[1] / 14) * 8 + (handEval.score[2] / 14) * 2;
-      break;
-    case HandRankType.Flush:
-      strength = 70 + (handEval.score[1] / 14) * 10;
-      break;
-    case HandRankType.Straight:
-      strength = 60 + (handEval.score[1] / 14) * 10;
-      break;
-    case HandRankType.ThreeOfAKind:
-      strength = 50 + (handEval.score[1] / 14) * 8 + (handEval.score[2] / 14) * 2;
-      break;
-    case HandRankType.TwoPair:
-      const highPair = handEval.score[1];
-      const lowPair = handEval.score[2];
-      const isTopTwo = highPair >= highestBoardRank && lowPair >= (boardRanks[1] || 0);
-      strength = isTopTwo ? 48 : 35 + (highPair / 14) * 8 + (lowPair / 14) * 4;
-      break;
-    case HandRankType.OnePair:
-      const pairRank = handEval.score[1];
-      const kickerRank = handEval.score[2];
-
-      const isOverpair = pairRank > highestBoardRank;
-      const isTopPair = pairRank === highestBoardRank;
-
-      if (isOverpair) {
-        strength = 33 + (pairRank / 14) * 2;
-      } else if (isTopPair) {
-        strength = 25 + (kickerRank / 14) * 7; // up to 32 with Ace kicker
-      } else if (pairRank >= (boardRanks[1] || 0)) {
-        strength = 15 + (pairRank / 14) * 5;   // Second/Middle pair
-      } else {
-        strength = 8 + (pairRank / 14) * 4;    // Bottom pair
-      }
-      break;
-    case HandRankType.HighCard:
-    default:
-      // Evaluate draws
-      const draws = evaluateDraws(holeCards, communityCards);
-      if (draws.flushDraw) {
-        // 4 cards to a flush. Very strong draw on flop (15 outs), slightly less on turn (9 outs)
-        strength = communityCards.length === 3 ? 22 : 12;
-      } else if (draws.straightDrawOESD) {
-        // Open ended straight draw (8 outs)
-        strength = communityCards.length === 3 ? 18 : 10;
-      } else if (draws.straightDrawGutshot) {
-        // Gutshot (4 outs)
-        strength = communityCards.length === 3 ? 8 : 4;
-      } else {
-        // Pure high card
-        const highCard = handEval.score[1];
-        strength = (highCard / 14) * 5; // max 5
-      }
-      break;
-  }
-
-  // Apply board danger discounts for vulnerable made hands (One Pair, Two Pair, Three of a Kind)
-  // when 4-to-a-straight or 4-to-a-flush are present on the board
-  const danger = analyzeBoardDanger(communityCards);
-  if (danger.fourToFlush || danger.fourToStraight) {
-    const isRiver = communityCards.length === 5;
-    const isTurn = communityCards.length === 4;
-
-    if (isRiver) {
-      if (handEval.type === HandRankType.ThreeOfAKind) {
-        strength = Math.max(10, strength - 20);
-      } else if (handEval.type === HandRankType.TwoPair) {
-        strength = Math.max(8, strength - 25);
-      } else if (handEval.type === HandRankType.OnePair) {
-        strength = Math.max(5, strength - 28);
-      }
-    } else if (isTurn) {
-      if (handEval.type === HandRankType.ThreeOfAKind) {
-        strength = Math.max(15, strength - 10);
-      } else if (handEval.type === HandRankType.TwoPair) {
-        strength = Math.max(12, strength - 15);
-      } else if (handEval.type === HandRankType.OnePair) {
-        strength = Math.max(8, strength - 18);
-      }
-    }
-  }
-
-  return { strength, handEval };
+  const analysis = analyzePostFlopHand(holeCards, communityCards);
+  return {
+    strength: analysis.combinedStrength,
+    handEval: analysis.handEval,
+  };
 }
 
-// Helper to find draws (straight/flush)
-function evaluateDraws(holeCards: Card[], communityCards: Card[]) {
-  const allCards = [...holeCards, ...communityCards];
-
-  // 1. Flush Draw
-  const suitCounts: Record<Suit, number> = { H: 0, D: 0, C: 0, S: 0 };
-  for (const c of allCards) {
-    suitCounts[c.suit]++;
-  }
-  const flushDraw = Object.values(suitCounts).some(count => count === 4);
-
-  // 2. Straight Draw (OESD or Gutshot)
-  const uniqueRanks: number[] = Array.from(new Set(allCards.map(c => c.rank))).sort((a, b) => a - b);
-
-  let straightDrawOESD = false;
-  let straightDrawGutshot = false;
-
-  // Include Ace as 1 for straight checks (1, 2, 3, 4, 5)
-  if (uniqueRanks.includes(14)) {
-    uniqueRanks.unshift(1); // Add Ace as rank 1
-  }
-
-  // Check for 4-card straights
-  for (let i = 0; i <= uniqueRanks.length - 4; i++) {
-    const sub = uniqueRanks.slice(i, i + 4);
-    const span = sub[3] - sub[0];
-
-    if (span === 3) {
-      // 4 consecutive ranks (e.g. 5,6,7,8).
-      // If it's not restricted at the ends (1,2,3,4 or 11,12,13,14 are 1-ended, so gutshot-like: 4 outs)
-      const isOneEnded = sub[0] === 1 || sub[3] === 14;
-      if (isOneEnded) {
-        straightDrawGutshot = true;
-      } else {
-        straightDrawOESD = true;
-      }
-    } else if (span === 4) {
-      // 4 cards in a span of 5 (e.g. 5,6,8,9 or 5,7,8,9 - gap in the middle: 4 outs)
-      straightDrawGutshot = true;
-    }
-  }
-
-  return { flushDraw, straightDrawOESD, straightDrawGutshot };
+/**
+ * Post-flop seat order relative to BTN: SB acts first (1), BB (2), ..., CO (7), BTN acts last (8).
+ */
+function getPostFlopOrder(seatIndex: number, btnIndex: number, tableSize = 8): number {
+  const dist = (seatIndex - btnIndex + tableSize) % tableSize;
+  return dist === 0 ? tableSize : dist;
 }
 
-export function getPlayerPastAggression(player: Player, currentStreet: 'preflop' | 'flop' | 'turn' | 'river'): number {
+/**
+ * Derives how many limpers and total players entered preflop before `seatIndex` acted.
+ */
+function inferPreflopContextFromState(
+  seatIndex: number,
+  players: Player[] | undefined,
+  actionLog: ActionEvent[] | undefined
+): { limpersBefore: number; playersEnteredBefore: number } {
+  if (actionLog && actionLog.length > 0) {
+    const entered = new Set<number>();
+    const raised = new Set<number>();
+    for (const ev of actionLog) {
+      if (ev.street !== 'preflop' || ev.seatIndex === seatIndex) continue;
+      if (ev.action === 'call') {
+        entered.add(ev.seatIndex);
+      } else if (ev.action === 'raise') {
+        entered.add(ev.seatIndex);
+        raised.add(ev.seatIndex);
+      }
+    }
+    let limpers = 0;
+    for (const s of entered) {
+      if (!raised.has(s)) limpers++;
+    }
+    return { limpersBefore: limpers, playersEnteredBefore: entered.size };
+  }
+
+  if (!players) return { limpersBefore: 0, playersEnteredBefore: 0 };
+  let limpersBefore = 0;
+  let playersEnteredBefore = 0;
+  for (const p of players) {
+    if (p.id === seatIndex || !p.isActive) continue;
+    const preActions = p.streetActions?.preflop ?? [];
+    const didRaise = preActions.includes('raise');
+    const didCall = preActions.includes('call');
+    if (didRaise) {
+      playersEnteredBefore++;
+    } else if (didCall) {
+      playersEnteredBefore++;
+      limpersBefore++;
+    }
+  }
+  return { limpersBefore, playersEnteredBefore };
+}
+
+export function getPlayerPastAggression(player: Player, currentStreet: BettingStreet): number {
   let aggression = 0;
 
-  // Preflop aggression
   if (currentStreet !== 'preflop') {
     const hasPreflopRaise = player.streetActions?.preflop?.includes('raise') || (player.streetBets?.preflop ?? 0) >= 8;
-    const hasPreflopBet = player.streetActions?.preflop?.includes('bet') || player.streetActions?.preflop?.includes('bb');
-    if (hasPreflopRaise) {
-      aggression += 1.5;
-    } else if (hasPreflopBet) {
-      aggression += 0.5;
-    }
+    if (hasPreflopRaise) aggression += 1.4;
   }
 
-  // Flop aggression
-  if (currentStreet !== 'preflop' && currentStreet !== 'flop') {
+  if (currentStreet === 'turn' || currentStreet === 'river') {
     const hasFlopRaise = player.streetActions?.flop?.includes('raise');
     const hasFlopBet = player.streetActions?.flop?.includes('bet');
-    if (hasFlopRaise) {
-      aggression += 2.0;
-    } else if (hasFlopBet) {
-      aggression += 1.5;
-    } else if (player.streetActions?.flop?.includes('call')) {
-      aggression += 0.5;
-    }
+    if (hasFlopRaise) aggression += 2.2;
+    else if (hasFlopBet) aggression += 1.4;
+    else if (player.streetActions?.flop?.includes('call')) aggression += 0.35;
   }
 
-  // Turn aggression
   if (currentStreet === 'river') {
     const hasTurnRaise = player.streetActions?.turn?.includes('raise');
     const hasTurnBet = player.streetActions?.turn?.includes('bet');
-    if (hasTurnRaise) {
-      aggression += 2.5;
-    } else if (hasTurnBet) {
-      aggression += 2.0;
-    } else if (player.streetActions?.turn?.includes('call')) {
-      aggression += 0.5;
-    }
+    if (hasTurnRaise) aggression += 2.8;
+    else if (hasTurnBet) aggression += 2.0;
+    else if (player.streetActions?.turn?.includes('call')) aggression += 0.4;
   }
 
   return aggression;
 }
 
-export function getPlayerPastWeakness(player: Player, currentStreet: 'preflop' | 'flop' | 'turn' | 'river'): number {
+export function getPlayerPastWeakness(player: Player, currentStreet: BettingStreet): number {
   let weakness = 0;
 
-  // Flop weakness (checked preflop or just checked flop if we are on turn/river)
   if (currentStreet === 'turn' || currentStreet === 'river') {
-    const hasFlopCheck = player.streetActions?.flop?.includes('check') && !player.streetActions?.flop?.includes('bet') && !player.streetActions?.flop?.includes('raise');
-    if (hasFlopCheck) {
+    const flopActions = player.streetActions?.flop ?? [];
+    if (flopActions.includes('check') && !flopActions.includes('bet') && !flopActions.includes('raise')) {
       weakness += 1.0;
     }
   }
 
-  // Turn weakness (checked turn if we are on river)
   if (currentStreet === 'river') {
-    const hasTurnCheck = player.streetActions?.turn?.includes('check') && !player.streetActions?.turn?.includes('bet') && !player.streetActions?.turn?.includes('raise');
-    if (hasTurnCheck) {
-      weakness += 1.0;
+    const turnActions = player.streetActions?.turn ?? [];
+    if (turnActions.includes('check') && !turnActions.includes('bet') && !turnActions.includes('raise')) {
+      weakness += 1.1;
     }
   }
 
   return weakness;
+}
+
+function sampleFromProbs(probs: ActionProbabilities): 'fold' | 'call' | 'raise' {
+  const r = Math.random();
+  if (r < probs.raise) return 'raise';
+  if (r < probs.raise + probs.call) return 'call';
+  return 'fold';
 }
 
 // Main AI Decision Function
@@ -412,226 +456,498 @@ export function makeAIDecision(params: {
   profile: AIProfile;
   holeCards: Card[];
   communityCards: Card[];
-  street: 'preflop' | 'flop' | 'turn' | 'river';
-  toCall: number;              // Amount needed to call
-  currentBet: number;          // Current bet on this street
-  raisesCount: number;         // Number of raises on this street (cap check)
-  btnIndex: number;            // Index of Dealer Button
-  seatIndex: number;           // Index of AI player seat
-  potSize: number;             // Current size of the pot
-  minRaise: number;            // Increment to raise
-  players?: Player[];          // List of players for history tracking
-  historyAwarenessScale?: number; // Global scale multiplier
+  street: BettingStreet;
+  toCall: number;
+  currentBet: number;
+  raisesCount: number;
+  btnIndex: number;
+  seatIndex: number;
+  potSize: number;
+  minRaise: number;
+  players?: Player[];
+  historyAwarenessScale?: number;
+  preflopAggressorId?: number | null;
+  actionLog?: ActionEvent[];
+  sessionMemory?: SessionMemory;
 }): 'fold' | 'call' | 'raise' {
   const {
-    profile, holeCards, communityCards, street, toCall, raisesCount,
-    btnIndex, seatIndex, potSize, minRaise, currentBet, players, historyAwarenessScale = 1.0
+    profile,
+    holeCards,
+    communityCards,
+    street,
+    toCall,
+    raisesCount,
+    btnIndex,
+    seatIndex,
+    potSize,
+    minRaise,
+    currentBet,
+    players,
+    historyAwarenessScale = 1.0,
+    preflopAggressorId = null,
+    actionLog,
+    sessionMemory,
   } = params;
 
-  const isCapped = raisesCount >= 4;
-  const activePlayersCount = players ? players.filter(p => p.isActive).length : 8;
-
-  // PRE-FLOP DECISION
+  // =========================================================================
+  // PRE-FLOP DECISION (Model-consistent soft probabilities + memory tweaks)
+  // =========================================================================
   if (street === 'preflop') {
-    const baseScore = calculateChenScore(holeCards);
+    const { limpersBefore, playersEnteredBefore } = inferPreflopContextFromState(
+      seatIndex,
+      players,
+      actionLog
+    );
 
-    // Add position modifier if position aware
-    const posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
+    const probs = getPreflopActionProbabilities({
+      profile,
+      holeCards,
+      seatIndex,
+      btnIndex,
+      toCall,
+      raisesCount,
+      potSize,
+      limpersBefore,
+      playersEnteredBefore,
+    });
 
-    // Add small random noise
-    const noise = (Math.random() - 0.5) * profile.randomnessFactor;
-
-    // Final thresholds
-    let callThreshold = profile.baseChenThreshold + posMod + noise;
-    let raiseThreshold = profile.raiseChenThreshold + posMod + noise;
-
-    // 1. Pre-flop Field Size Modifier:
-    // Tighten thresholds as more players are active (relative to heads-up/short-handed)
-    const fieldSizePreflopMod = (activePlayersCount - 2) * 0.35;
-    callThreshold += fieldSizePreflopMod;
-    raiseThreshold += fieldSizePreflopMod;
-
-    // Tighten up threshold if there's action in front of us
-    if (toCall > 4) {
-      // Someone raised. Add premium requirements
-      callThreshold += 1.5;
-      raiseThreshold += 2.0;
-    }
-    if (toCall > 8) {
-      // Re-raised. Add even more premium requirements
-      callThreshold += 2.0;
-      raiseThreshold += 2.5;
-    }
-
-    // 2. Pre-flop Pot Odds Modifier:
-    // If facing a bet/raise, adjust threshold based on preflop pot odds.
-    if (toCall > 0) {
-      const potRatio = Math.max(0.1, potSize / toCall);
-      // Benchmarked against standard 2:1 odds pre-flop.
-      // Better odds -> lower callThreshold (more willing to call).
-      // Worse odds -> higher callThreshold.
-      const preflopOddsMod = Math.log2(potRatio / 2.0) * 0.8;
-      const cappedOddsMod = Math.max(-2.0, Math.min(2.0, preflopOddsMod));
-      callThreshold -= cappedOddsMod;
-    }
-
-    // Additional caution on 3-bet / 4-bet streets preflop
-    if (raisesCount >= 2) {
-      callThreshold += 2.0;
-      raiseThreshold += 3.5;
+    // Subtle cross-hand preflop adaptation for aware players facing a known Nit or Maniac raiser
+    const awareness = (profile.historyAwareness ?? 0.5) * historyAwarenessScale;
+    if (awareness > 0.35 && sessionMemory && raisesCount >= 1 && preflopAggressorId !== null && preflopAggressorId !== seatIndex) {
+      const raiserStats = sessionMemory.byPlayer[preflopAggressorId];
+      const rates = getPlayerObservedRates(raiserStats);
+      if (rates.sampleSize >= 12) {
+        const memWeight = clamp((rates.sampleSize - 10) / 20, 0, 1) * awareness;
+        if (rates.pfr < 0.08 && toCall > 0) {
+          // Very nitty raiser -> tighten up calling/3-betting slightly
+          const shift = 0.22 * memWeight;
+          probs.raise = Math.max(0, probs.raise * (1 - shift));
+          probs.call = Math.max(0, probs.call * (1 - shift * 0.7));
+          probs.fold = Math.max(0, 1 - probs.raise - probs.call);
+        } else if (rates.pfr > 0.28 && toCall > 0) {
+          // Very loose raiser -> defend / 3-bet slightly lighter
+          const boost = 0.16 * memWeight;
+          const move = probs.fold * boost;
+          probs.fold -= move;
+          probs.call += move * 0.65;
+          probs.raise += move * 0.35;
+        }
+      }
     }
 
-    if (baseScore >= raiseThreshold && !isCapped) {
-      return 'raise';
-    } else if (baseScore >= callThreshold || toCall === 0) {
-      return toCall === 0 ? 'call' : 'call'; // 'call' works as check if toCall is 0
-    } else {
-      // If we are in BB and toCall is 0 (or we checked), we call (which is checking)
-      return toCall === 0 ? 'call' : 'fold';
-    }
+    return sampleFromProbs(probs);
   }
 
+  // =========================================================================
   // POST-FLOP DECISION (Flop, Turn, River)
-  const { strength } = calculatePostFlopStrength(holeCards, communityCards);
+  // =========================================================================
+  const isCapped = raisesCount >= 4;
+  const analysis = analyzePostFlopHand(holeCards, communityCards);
+  const { boardTexture, draws, madeCategory, usesHoleCardForMade, handEval } = analysis;
+  let strength = analysis.combinedStrength;
 
-  // Aggression adjustment
+  const activePlayers = players ? players.filter(p => p.isActive) : [];
+  const activePlayersCount = Math.max(2, activePlayers.length || 3);
   const agg = profile.postFlopAggression;
-
-  // Random bluff factor: chance to raise/bet light or draw aggressively
-  const bluffRoll = Math.random();
-  // Disable bluffing on 3-bet/4-bet streets; players play cautiously
-  const canBluff = raisesCount < 2;
-  const isBluffing = canBluff && (bluffRoll < (agg * 0.12)); // max 12% bluff rate for maniac
-
-  // Decide thresholds based on street and how much it costs to play
-  let raiseCutoff = 45 - (agg * 15); // standard TAG needs 35+ strength to bet/raise
-  let callCutoff = 22 - (agg * 10);  // standard TAG needs 15+ strength to call
-
-  // 1. Post-flop Field Size Modifier:
-  // Tighten thresholds in multi-way pots to play more defensively (hand values are diluted).
-  const fieldSizePostflopMod = (activePlayersCount - 2) * 2.0;
-  callCutoff += fieldSizePostflopMod;
-  raiseCutoff += fieldSizePostflopMod;
-
-  // 2. Adjust based on the size of the bet we are facing and pot odds
-  if (toCall > 0) {
-    // We are facing a bet. For raising, we adjust the threshold upwards since it's a re-raise.
-    raiseCutoff += (toCall / minRaise) * 6;
-
-    // For calling, we adjust based on pot odds.
-    const potRatio = Math.max(0.1, potSize / toCall);
-    // Benchmarked against standard 5:1 pot odds.
-    // Better pot odds (ratio > 5) -> lower callCutoff (more likely to call).
-    // Worse pot odds (ratio < 5) -> higher callCutoff (more likely to fold).
-    const oddsAdjustment = Math.log2(potRatio / 5.0) * 8.0;
-    const cappedOddsAdjustment = Math.max(-15, Math.min(15, oddsAdjustment));
-    callCutoff -= cappedOddsAdjustment;
-  }
-
-  // History awareness adjustments
   const awareness = (profile.historyAwareness ?? 0.5) * historyAwarenessScale;
 
-  if (players && players.length > 0 && awareness > 0) {
+  // Position & Initiative
+  const myOrder = getPostFlopOrder(seatIndex, btnIndex, 8);
+  const activeOpponents = activePlayers.filter(p => p.id !== seatIndex);
+  const isInPosition = activeOpponents.every(op => getPostFlopOrder(op.id, btnIndex, 8) < myOrder);
+  const isPreflopAggressor = preflopAggressorId === seatIndex;
+  const pfaPlayer = preflopAggressorId !== null && players ? players[preflopAggressorId] : null;
+  const pfaActiveAndYetToAct =
+    Boolean(pfaPlayer && pfaPlayer.id !== seatIndex && pfaPlayer.isActive && !pfaPlayer.hasActed && !pfaPlayer.isAllIn);
+
+  const myStreetActions = players?.[seatIndex]?.streetActions?.[street] ?? [];
+  const didCheckThisStreet = myStreetActions.includes('check');
+
+  // Heads-up vs Multi-way made-hand strength scaling
+  // One-pair hands play much stronger HU and get diluted in 4-6 way family pots.
+  if (usesHoleCardForMade && handEval.type === HandRankType.OnePair) {
+    if (activePlayersCount === 2) {
+      strength += 5.5;
+    } else if (activePlayersCount >= 4) {
+      strength -= Math.min(9, (activePlayersCount - 3) * 3.0);
+    }
+  } else if (activePlayersCount === 2 && handEval.type === HandRankType.HighCard && analysis.draws.overcardCount >= 1) {
+    strength += 3.0;
+  }
+
+  // Base thresholds by archetype aggression
+  // Note: Calling Stations (LP, agg ~0.15) should have a VERY low callCutoff (sticky!) and high raiseCutoff (passive!)
+  let raiseCutoff: number;
+  let callCutoff: number;
+
+  if (profile.style === 'LP') {
+    raiseCutoff = 57 - agg * 10; // Rarely bets/raises unless two-pair+ / monster
+    callCutoff = 7 - agg * 4;    // Very sticky calling station
+  } else if (profile.style === 'NIT') {
+    raiseCutoff = 46 - agg * 10;
+    callCutoff = 22 - agg * 5;
+  } else if (profile.style === 'LAG') {
+    raiseCutoff = 35 - agg * 8;
+    callCutoff = 11 - agg * 4;
+  } else if (profile.style === 'TAG') {
+    raiseCutoff = 42 - agg * 10;
+    callCutoff = 17 - agg * 5;
+  } else {
+    // STANDARD
+    raiseCutoff = 45 - agg * 10;
+    callCutoff = 15 - agg * 5;
+  }
+
+  // Multi-way field adjustment (softer than before, since 1-pair strength already scaled)
+  const fieldMod = (activePlayersCount - 2) * 1.4;
+  raiseCutoff += fieldMod;
+  callCutoff += fieldMod * 0.9;
+
+  // Big-bet street dynamics ($4 Flop -> $8 Turn/River)
+  // On flop, cheap bets allow peels with overcards/gutshots/bottom pair; on turn/river ($8), tighter!
+  if (street === 'flop') {
+    callCutoff -= 3.5; // Easier flop peels in 4/8 Limit
+  } else if (street === 'turn') {
+    callCutoff += 3.5; // Turn peel-or-fold inflection when bet doubles to $8
+    raiseCutoff += 2.0;
+  } else if (street === 'river') {
+    callCutoff += 5.5;
+    raiseCutoff += 3.5;
+  }
+
+  // Pot odds & bet sizing adjustment when facing a bet
+  if (toCall > 0) {
+    raiseCutoff += (toCall / Math.max(4, minRaise)) * 5.5;
+
+    const potRatio = Math.max(0.5, potSize / toCall);
+    // Benchmarked against 5.5:1 Limit pot odds
+    const oddsAdj = Math.log2(potRatio / 5.5) * 7.5;
+    callCutoff -= clamp(oddsAdj, -11, 14);
+  }
+
+  // =========================================================================
+  // INTRA-HAND NARRATIVE MEMORY (Check-raises, Donk bets, C-bets, Wake-ups)
+  // =========================================================================
+  const streetEvents = (actionLog ?? []).filter(e => e.street === street);
+  const lastAggressiveEvent = [...streetEvents].reverse().find(e => e.action === 'bet' || e.action === 'raise');
+  const facingCheckRaise = Boolean(toCall > 0 && lastAggressiveEvent?.isCheckRaise);
+  const facingDonkBet = Boolean(toCall > 0 && lastAggressiveEvent?.isDonkBet && raisesCount === 1);
+
+  if (awareness > 0 && players && players.length > 0) {
     if (toCall > 0) {
-      // Facing a bet: tighten up against opponents who showed strength on prior streets
-      const activeBettors = players.filter(p =>
-        p.id !== seatIndex &&
-        p.isActive &&
-        p.currentStreetBet === currentBet &&
-        currentBet > 0
+      // Check-raise alarm: aware players strongly respect check-raises!
+      if (facingCheckRaise) {
+        callCutoff += 9.0 * awareness;
+        raiseCutoff += 14.0 * awareness;
+      }
+
+      // Donk bet read: often medium strength or draw rather than nutted (unless re-raised)
+      if (facingDonkBet) {
+        callCutoff -= 2.5 * awareness;
+      }
+
+      // Prior-street aggression from current bettor(s)
+      const activeBettors = players.filter(
+        p => p.id !== seatIndex && p.isActive && p.currentStreetBet === currentBet && currentBet > 0
       );
 
       let maxOpponentAgg = 0;
+      let passiveWakeUp = false;
+      let maniacBarreling = false;
+
       for (const bettor of activeBettors) {
         const oppAgg = getPlayerPastAggression(bettor, street);
-        if (oppAgg > maxOpponentAgg) {
-          maxOpponentAgg = oppAgg;
+        if (oppAgg > maxOpponentAgg) maxOpponentAgg = oppAgg;
+
+        // Cross-hand + table observation of bettor style
+        const oppStats = sessionMemory?.byPlayer[bettor.id];
+        const rates = getPlayerObservedRates(oppStats);
+        const hasSample = rates.sampleSize >= 10;
+        const memWeight = hasSample ? clamp((rates.sampleSize - 8) / 22, 0, 1) * awareness : 0;
+
+        // Passive player wake-up on Turn/River (e.g., Calling Station or Nit raising the big-bet street!)
+        const observedPassive = hasSample && rates.af < 0.75 && rates.vpip > 0.12;
+        const knownPassiveLine =
+          (street === 'turn' || street === 'river') &&
+          raisesCount >= 2 &&
+          (observedPassive || (bettor.profile.postFlopAggression < 0.30 && !hasSample && awareness > 0.6));
+        if (knownPassiveLine) {
+          passiveWakeUp = true;
+        }
+
+        // Maniac / LAG barreling detection -> aware players bluff-catch lighter!
+        if (hasSample && rates.af > 1.9 && rates.vpip > 0.38) {
+          maniacBarreling = true;
+          callCutoff -= 7.5 * memWeight;
+        } else if (hasSample && rates.vpip < 0.20 && rates.pfr < 0.13) {
+          // Known Nit betting -> fold marginal hands
+          callCutoff += 6.5 * memWeight;
+          raiseCutoff += 7.0 * memWeight;
         }
       }
 
       if (maxOpponentAgg > 0) {
-        const callTighten = maxOpponentAgg * awareness * 5.0;
-        const raiseTighten = maxOpponentAgg * awareness * 6.5;
-        callCutoff += callTighten;
-        raiseCutoff += raiseTighten;
+        callCutoff += maxOpponentAgg * awareness * 3.8;
+        raiseCutoff += maxOpponentAgg * awareness * 5.0;
+      }
+
+      if (passiveWakeUp && handEval.type <= HandRankType.OnePair) {
+        // Big alarm: passive player woke up on turn/river -> downgrade 1-pair heavily
+        callCutoff += 15.0 * awareness;
+        raiseCutoff += 18.0 * awareness;
+      } else if (maniacBarreling && handEval.type >= HandRankType.OnePair && usesHoleCardForMade) {
+        // Call down lighter against maniacs
+        callCutoff -= 4.0 * awareness;
       }
     } else {
-      // Free to check/bet: exploit opponents showing weakness on prior streets
-      const activeOpponents = players.filter(p => p.id !== seatIndex && p.isActive);
-      let maxOpponentWeakness = 0;
+      // Checked to us (toCall === 0): exploit checked-through weakness & opponent fold rates
+      let maxWeakness = 0;
+      let avgOppFoldToBet = 0;
+      let sampleCount = 0;
+      let facingCallingStation = false;
+
       for (const opp of activeOpponents) {
-        const oppWeak = getPlayerPastWeakness(opp, street);
-        if (oppWeak > maxOpponentWeakness) {
-          maxOpponentWeakness = oppWeak;
+        const w = getPlayerPastWeakness(opp, street);
+        if (w > maxWeakness) maxWeakness = w;
+
+        const oppStats = sessionMemory?.byPlayer[opp.id];
+        const rates = getPlayerObservedRates(oppStats);
+        if (rates.sampleSize >= 10) {
+          avgOppFoldToBet += rates.foldToBet;
+          sampleCount++;
+          if (rates.foldToBet < 0.26 && rates.wtsd > 0.44) {
+            facingCallingStation = true;
+          }
         }
       }
 
-      if (maxOpponentWeakness > 0) {
-        const raiseLoosen = maxOpponentWeakness * awareness * 6.0;
-        raiseCutoff = Math.max(15, raiseCutoff - raiseLoosen); // limit how low we can go
+      if (maxWeakness > 0) {
+        raiseCutoff = Math.max(16, raiseCutoff - maxWeakness * awareness * 5.0);
+      }
+
+      if (sampleCount > 0) {
+        const meanFold = avgOppFoldToBet / sampleCount;
+        const memWeight = clamp(awareness, 0, 1.2);
+        if (meanFold > 0.48) {
+          // Opponents fold too much -> bet wider / steal more
+          raiseCutoff -= 5.5 * memWeight;
+        } else if (facingCallingStation) {
+          // Against calling stations: value-bet thinner with real pairs, DON'T bluff with air!
+          if (usesHoleCardForMade && handEval.type >= HandRankType.OnePair && strength >= 22) {
+            raiseCutoff -= 6.5 * memWeight;
+          } else if (!usesHoleCardForMade) {
+            raiseCutoff += 10.0 * memWeight;
+          }
+        }
       }
     }
 
-    // A street that checks around indicates a weak/uncontested pot: increase AI aggression on subsequent streets
-    let checkedAroundStreetsCount = 0;
-    if (street === 'turn' || street === 'river') {
-      const flopCheckedAround = players.every(p => (p.streetBets?.flop ?? 0) === 0);
-      if (flopCheckedAround) {
-        checkedAroundStreetsCount++;
+    // Checked-around prior streets indicate weak capped ranges -> attack more often
+    let checkedAroundCount = 0;
+    if ((street === 'turn' || street === 'river') && players.every(p => (p.streetBets?.flop ?? 0) === 0)) {
+      checkedAroundCount++;
+    }
+    if (street === 'river' && players.every(p => (p.streetBets?.turn ?? 0) === 0)) {
+      checkedAroundCount++;
+    }
+    if (checkedAroundCount > 0) {
+      raiseCutoff = Math.max(14, raiseCutoff - checkedAroundCount * awareness * 6.5);
+      callCutoff = Math.max(10, callCutoff - checkedAroundCount * awareness * 3.0);
+    }
+  }
+
+  // =========================================================================
+  // TACTICAL LIMIT HOLD'EM PLAYS (C-bet, Check to PFA, Check-Raise, Slowplay, Free Card)
+  // =========================================================================
+  let tacticalRaiseBonus = 0; // Shifts effective raise probability
+  let forceCheckTrap = false;
+
+  if (toCall === 0) {
+    // 1. Continuation Bet (Flop, PFA, checked to us)
+    if (street === 'flop' && isPreflopAggressor) {
+      const boardFavorable =
+        boardTexture.wetness === 'dry' ||
+        boardTexture.highCardTier === 'ace-high' ||
+        boardTexture.highCardTier === 'broadway';
+      if (activePlayersCount <= 3 && boardFavorable) {
+        if (profile.style === 'TAG' || profile.style === 'LAG') {
+          tacticalRaiseBonus += 18;
+        } else if (profile.style === 'STANDARD') {
+          tacticalRaiseBonus += 11;
+        } else if (profile.style === 'NIT') {
+          tacticalRaiseBonus += 4;
+        }
+      } else if (activePlayersCount <= 3) {
+        tacticalRaiseBonus += agg * 9;
       }
     }
-    if (street === 'river') {
-      const turnCheckedAround = players.every(p => (p.streetBets?.turn ?? 0) === 0);
-      if (turnCheckedAround) {
-        checkedAroundStreetsCount++;
+
+    // 2. OOP Non-Aggressor: default to checking to the PFA instead of donk-betting!
+    if (street === 'flop' && !isPreflopAggressor && pfaActiveAndYetToAct) {
+      if (profile.style === 'TAG' || profile.style === 'STANDARD' || profile.style === 'NIT') {
+        // Strong hands may check-raise trap; medium/weak hands check to PFA
+        if (strength >= 48 && Math.random() < 0.65) {
+          forceCheckTrap = true;
+        } else if (strength < 48) {
+          tacticalRaiseBonus -= 18; // Strongly suppress random OOP donk bets
+        }
+      } else if (profile.style === 'LP') {
+        tacticalRaiseBonus -= 10;
       }
     }
 
-    if (checkedAroundStreetsCount > 0) {
-      const aggressionIncrease = checkedAroundStreetsCount * awareness * 8.0;
-      raiseCutoff = Math.max(15, raiseCutoff - aggressionIncrease);
-
-      const callLoosen = checkedAroundStreetsCount * awareness * 4.0;
-      callCutoff = Math.max(10, callCutoff - callLoosen);
+    // 3. Dry-flop slowplay with monster (Set / Full House / Quads / Top Two) to raise the $8 turn!
+    if (
+      street === 'flop' &&
+      boardTexture.wetness === 'dry' &&
+      (madeCategory === 'set' || madeCategory === 'full-house' || madeCategory === 'quads' || madeCategory === 'two-pair-top') &&
+      (profile.style === 'TAG' || profile.style === 'STANDARD') &&
+      Math.random() < 0.35
+    ) {
+      forceCheckTrap = true;
     }
-  }
 
-  // Additional caution on 3-bet / 4-bet streets postflop:
-  // Players slow down and only raise with premium hands (Straight or better on most boards),
-  // and call only with solid made hands (Two Pair / Three of a Kind or better on turn/river).
-  if (raisesCount >= 2) {
-    raiseCutoff = Math.max(raiseCutoff + 25, 65); // Needs Straight (60) or better (preferably Flush (70))
-    if (street === 'flop') {
-      // On flop, allow calling with strong draws (strength >= 18) or top pair/better
-      callCutoff = Math.max(callCutoff + 10, 18);
-    } else {
-      // On turn/river, require strong made hands
-      callCutoff = Math.max(callCutoff + 15, 35);
+    // 4. IP Pot-Control Check-Back on Turn with medium 1-pair on scary/wet boards
+    if (
+      street === 'turn' &&
+      isInPosition &&
+      (madeCategory === 'second-pair' || madeCategory === 'top-pair-weak') &&
+      boardTexture.wetness === 'very-wet' &&
+      profile.style !== 'LAG'
+    ) {
+      tacticalRaiseBonus -= 10;
     }
-  }
 
-  // River is special: no more cards to come, draws are worthless
-  if (street === 'river' && strength < 25) {
-    // Hand strength must be actual pairs or better to call river bets, draws have failed
-    callCutoff = Math.max(callCutoff, 25);
-    raiseCutoff = Math.max(raiseCutoff, 50);
-  }
-
-  if ((strength >= raiseCutoff || isBluffing) && !isCapped) {
-    return 'raise';
-  } else if (strength >= callCutoff || toCall === 0) {
-    return 'call'; // call / check
+    // 5. IP Thin Value / River Stab when checked through
+    if (isInPosition && (street === 'turn' || street === 'river')) {
+      tacticalRaiseBonus += 4.5 + agg * 4.0;
+    }
   } else {
-    // If it's free to stay, we check (which translates to 'call' action with toCall=0)
-    return toCall === 0 ? 'call' : 'fold';
+    // Facing a bet (toCall > 0):
+
+    // 1. Check-raise follow-through (we checked earlier on this street!)
+    if (didCheckThisStreet && raisesCount === 1 && !isCapped) {
+      if (strength >= 45 || (street === 'flop' && draws.isComboDraw)) {
+        tacticalRaiseBonus += 14;
+      }
+    }
+
+    // 2. IP Free-Card Flop Raise with strong draws (Flush Draw, OESD, Combo Draw)
+    if (
+      street === 'flop' &&
+      isInPosition &&
+      raisesCount === 1 &&
+      !isCapped &&
+      (draws.hasFlushDraw || draws.hasOESD || draws.isComboDraw) &&
+      (profile.style === 'TAG' || profile.style === 'LAG' || profile.style === 'STANDARD')
+    ) {
+      tacticalRaiseBonus += draws.isComboDraw ? 16 : 9;
+    }
+
+    // 3. Dry-flop smooth-call slowplay to raise the $8 turn
+    if (
+      street === 'flop' &&
+      boardTexture.wetness === 'dry' &&
+      raisesCount === 1 &&
+      (madeCategory === 'set' || madeCategory === 'full-house' || madeCategory === 'quads') &&
+      (profile.style === 'TAG' || profile.style === 'STANDARD') &&
+      Math.random() < 0.32
+    ) {
+      tacticalRaiseBonus -= 25; // Smooth-call flop, ambush turn
+    }
   }
+
+  // 3-bet / 4-bet street caution postflop
+  if (raisesCount >= 2) {
+    raiseCutoff = Math.max(raiseCutoff + 20, 60);
+    if (street === 'flop') {
+      // Allow calling flop 3-bets with combo draws, strong flush/straight draws, or strong top pair+
+      callCutoff = Math.max(callCutoff + 8, 20);
+    } else {
+      callCutoff = Math.max(callCutoff + 13, 33);
+    }
+  }
+
+  // River reality check: draws have missed; require actual made hand unless bluffing
+  if (street === 'river' && !usesHoleCardForMade) {
+    callCutoff = Math.max(callCutoff, 26);
+    raiseCutoff = Math.max(raiseCutoff, 48);
+  }
+
+  // =========================================================================
+  // EQUITY-DRIVEN SEMI-BLUFFS & RARE PURE BLUFFS
+  // =========================================================================
+  let semiBluffProb = 0;
+  if (!isCapped && raisesCount < 2 && !forceCheckTrap) {
+    if (street === 'flop' || street === 'turn') {
+      // Semi-bluff with real equity (draws, combo draws, overcards on dry boards)
+      const drawEquityFactor =
+        (draws.isComboDraw ? 0.36 : 0) +
+        (draws.hasFlushDraw ? 0.18 : 0) +
+        (draws.hasOESD ? 0.16 : 0) +
+        (draws.hasGutshot && draws.overcardCount >= 1 ? 0.08 : 0) +
+        (draws.overcardCount === 2 && boardTexture.wetness === 'dry' && toCall === 0 ? 0.10 : 0);
+
+      semiBluffProb = drawEquityFactor * (0.3 + agg * 0.85);
+
+      // Pure air bluff (very rare except LAG or IP checked-to spots)
+      if (drawEquityFactor === 0 && toCall === 0) {
+        semiBluffProb = profile.style === 'LAG' ? 0.14 : (isInPosition ? agg * 0.04 : 0.01);
+      }
+    } else if (street === 'river' && toCall === 0 && isInPosition) {
+      // River stab bluff when checked to in position (mostly LAG/TAG with busted draws)
+      semiBluffProb = profile.style === 'LAG' ? 0.16 : (profile.style === 'TAG' ? 0.06 : 0.02);
+    }
+  }
+
+  // =========================================================================
+  // SOFT PROBABILISTIC DECISION (Sigmoid blending — no rigid cliffs)
+  // =========================================================================
+  if (forceCheckTrap && toCall === 0) {
+    return 'call'; // Check to trap / slowplay
+  }
+
+  const temp = Math.max(4.0, 4.5 + profile.randomnessFactor * 2.0);
+  const effectiveRaiseStrength = strength + tacticalRaiseBonus;
+
+  let pContinue = toCall === 0 ? 1.0 : sigmoid((strength - callCutoff) / temp);
+  let pRaise = isCapped ? 0 : sigmoid((effectiveRaiseStrength - raiseCutoff) / temp);
+
+  // Blend in equity-driven semi-bluff probability
+  if (semiBluffProb > 0 && !isCapped) {
+    pRaise = Math.max(pRaise, Math.min(0.65, pRaise + semiBluffProb * (1 - pRaise)));
+  }
+
+  // Calling Stations stay passive unless genuinely holding a strong hand
+  if (profile.style === 'LP' && strength < 42) {
+    pRaise *= 0.25;
+  }
+
+  // Hard sanity guardrails so bots never fold the nuts or call river 4-bets with 7-high
+  if (toCall === 0) {
+    pContinue = 1.0;
+  } else {
+    if (strength >= callCutoff + 18) pContinue = 0.995;
+    if (strength <= callCutoff - 18 && !draws.hasFlushDraw && !draws.hasOESD) pContinue = 0.005;
+  }
+
+  const finalRaise = clamp(Math.min(pContinue, pRaise), 0, 1);
+  const finalCall = Math.max(0, pContinue - finalRaise);
+  const finalFold = Math.max(0, 1 - pContinue);
+  const sum = finalFold + finalCall + finalRaise;
+
+  return sampleFromProbs({
+    fold: finalFold / sum,
+    call: finalCall / sum,
+    raise: finalRaise / sum,
+  });
 }
 
 export const AI_NAMES = [
-  "Sam", "Mike", "Carl", "Rocky", "Pete", "Ned", "Alex", "Jordan",
-  "Taylor", "Morgan", "Chris", "Pat", "Terry", "Robin", "Casey",
-  "Jamie", "Skyler", "Jesse", "Kim", "Kelly", "Dana", "Drew",
-  "Ryan", "Avery", "Aiden", "Blair", "Gale", "Quinn"
+  'Sam', 'Mike', 'Carl', 'Rocky', 'Pete', 'Ned', 'Alex', 'Jordan',
+  'Taylor', 'Morgan', 'Chris', 'Pat', 'Terry', 'Robin', 'Casey',
+  'Jamie', 'Skyler', 'Jesse', 'Kim', 'Kelly', 'Dana', 'Drew',
+  'Ryan', 'Avery', 'Aiden', 'Blair', 'Gale', 'Quinn',
 ];
 
 interface StyleRanges {
@@ -650,7 +966,7 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
     raiseChenThreshold: { min: 6.0, max: 7.5 },
     randomnessFactor: { min: 0.5, max: 1.5 },
     postFlopAggression: { min: 0.40, max: 0.60 },
-    historyAwareness: { min: 0.35, max: 0.50 }
+    historyAwareness: { min: 0.35, max: 0.50 },
   },
   TAG: {
     isPositionAware: true,
@@ -658,7 +974,7 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
     raiseChenThreshold: { min: 7.5, max: 9.0 },
     randomnessFactor: { min: 0.5, max: 1.0 },
     postFlopAggression: { min: 0.70, max: 0.85 },
-    historyAwareness: { min: 0.70, max: 0.95 }
+    historyAwareness: { min: 0.70, max: 0.95 },
   },
   LP: {
     isPositionAware: false,
@@ -666,7 +982,7 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
     raiseChenThreshold: { min: 9.0, max: 11.0 },
     randomnessFactor: { min: 0.8, max: 1.2 },
     postFlopAggression: { min: 0.10, max: 0.25 },
-    historyAwareness: { min: 0.05, max: 0.25 }
+    historyAwareness: { min: 0.05, max: 0.25 },
   },
   LAG: {
     isPositionAware: false,
@@ -674,7 +990,7 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
     raiseChenThreshold: { min: 4.5, max: 5.0 },
     randomnessFactor: { min: 1.2, max: 1.8 },
     postFlopAggression: { min: 0.85, max: 0.95 },
-    historyAwareness: { min: 0.10, max: 0.30 }
+    historyAwareness: { min: 0.10, max: 0.30 },
   },
   NIT: {
     isPositionAware: true,
@@ -682,8 +998,8 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
     raiseChenThreshold: { min: 9.0, max: 10.5 },
     randomnessFactor: { min: 0.3, max: 0.7 },
     postFlopAggression: { min: 0.30, max: 0.50 },
-    historyAwareness: { min: 0.65, max: 0.85 }
-  }
+    historyAwareness: { min: 0.65, max: 0.85 },
+  },
 };
 
 export function getRandomAIProfile(name?: string): AIProfile {
@@ -710,22 +1026,15 @@ export function getRandomAIProfile(name?: string): AIProfile {
 
   const ranges = STYLE_RANGES[style];
 
-  const isPositionAware = ranges.isPositionAware;
-  const baseChenThreshold = sample(ranges.baseChenThreshold, 1);
-  const raiseChenThreshold = sample(ranges.raiseChenThreshold, 1);
-  const randomnessFactor = sample(ranges.randomnessFactor, 1);
-  const postFlopAggression = sample(ranges.postFlopAggression, 2);
-  const historyAwareness = sample(ranges.historyAwareness, 2);
-
   return {
-    name: name || "AI Player",
+    name: name || 'AI Player',
     style,
-    isPositionAware,
-    baseChenThreshold,
-    raiseChenThreshold,
-    randomnessFactor,
-    postFlopAggression,
-    historyAwareness
+    isPositionAware: ranges.isPositionAware,
+    baseChenThreshold: sample(ranges.baseChenThreshold, 1),
+    raiseChenThreshold: sample(ranges.raiseChenThreshold, 1),
+    randomnessFactor: sample(ranges.randomnessFactor, 1),
+    postFlopAggression: sample(ranges.postFlopAggression, 2),
+    historyAwareness: sample(ranges.historyAwareness, 2),
   };
 }
 
@@ -733,4 +1042,3 @@ export function getRandomNames(count = 7): string[] {
   const shuffled = [...AI_NAMES].sort(() => Math.random() - 0.5);
   return shuffled.slice(0, count);
 }
-

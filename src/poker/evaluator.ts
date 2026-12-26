@@ -246,3 +246,208 @@ export function compareScores(scoreA: number[], scoreB: number[]): number {
   }
   return 0;
 }
+
+const SUIT_TO_INDEX: Record<string, number> = { H: 0, D: 1, C: 2, S: 3 };
+
+/**
+ * Encodes a Card into a compact integer: (suitIndex << 4) | rank.
+ * suitIndex in 0..3, rank in 2..14.
+ */
+export function encodeCard(card: Card): number {
+  return (SUIT_TO_INDEX[card.suit] << 4) | card.rank;
+}
+
+// Reusable scratch buffers for zero-allocation hot-loop evaluation.
+const _rankCounts = new Uint8Array(15);
+const _suitCounts = new Uint8Array(4);
+const _suitMasks = new Uint16Array(4);
+
+/**
+ * Finds the highest 5-card straight high rank (5..14) in a rank bitmask
+ * where bit `r` is set if rank `r` (2..14) is present. Returns 0 if none.
+ */
+function findStraightHigh(rankMask: number): number {
+  // Mirror Ace (bit 14) to bit 1 for A-2-3-4-5 wheel straight.
+  const mask = (rankMask & (1 << 14)) ? (rankMask | (1 << 1)) : rankMask;
+  for (let high = 14; high >= 5; high--) {
+    const pattern = 0x1f << (high - 4);
+    if ((mask & pattern) === pattern) {
+      return high;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Extracts the top `count` highest set bits from `rankMask` (in 14..2)
+ * packed into 4-bit nibbles (most significant first).
+ */
+function packTopBits(rankMask: number, count: number): number {
+  let packed = 0;
+  let found = 0;
+  for (let r = 14; r >= 2 && found < count; r--) {
+    if (rankMask & (1 << r)) {
+      packed = (packed << 4) | r;
+      found++;
+    }
+  }
+  return packed;
+}
+
+/**
+ * Ultra-fast zero-allocation 7-card (or 5-7 card) hand evaluator operating on
+ * encoded card integers `(suitIndex << 4) | rank`.
+ *
+ * Returns a strictly comparable positive integer score whose ordering is 100%
+ * equivalent to `compareScores(evaluate7CardHand(...).score, ...)`.
+ */
+export function evaluate7CardFastEncoded(
+  c0: number,
+  c1: number,
+  c2: number,
+  c3: number,
+  c4: number,
+  c5: number,
+  c6: number
+): number {
+  _rankCounts.fill(0);
+  _suitCounts[0] = 0; _suitCounts[1] = 0; _suitCounts[2] = 0; _suitCounts[3] = 0;
+  _suitMasks[0] = 0; _suitMasks[1] = 0; _suitMasks[2] = 0; _suitMasks[3] = 0;
+
+  let allRanksMask = 0;
+
+  // Unrolled accumulation of the 7 encoded cards
+  let r: number;
+  let s: number;
+
+  r = c0 & 0xf; s = c0 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c1 & 0xf; s = c1 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c2 & 0xf; s = c2 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c3 & 0xf; s = c3 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c4 & 0xf; s = c4 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c5 & 0xf; s = c5 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+  r = c6 & 0xf; s = c6 >> 4; _rankCounts[r]++; _suitCounts[s]++; _suitMasks[s] |= (1 << r); allRanksMask |= (1 << r);
+
+  // Check flush suit (at most one suit can have >= 5 cards in a 7-card hand)
+  let flushSuit = -1;
+  if (_suitCounts[0] >= 5) flushSuit = 0;
+  else if (_suitCounts[1] >= 5) flushSuit = 1;
+  else if (_suitCounts[2] >= 5) flushSuit = 2;
+  else if (_suitCounts[3] >= 5) flushSuit = 3;
+
+  // 1. Straight Flush
+  if (flushSuit !== -1) {
+    const sfHigh = findStraightHigh(_suitMasks[flushSuit]);
+    if (sfHigh > 0) {
+      return (HandRankType.StraightFlush << 20) | (sfHigh << 16);
+    }
+  }
+
+  // Scan ranks descending to find quads, trips, pairs
+  let quadRank = 0;
+  let trip1 = 0;
+  let trip2 = 0;
+  let pair1 = 0;
+  let pair2 = 0;
+
+  for (let rank = 14; rank >= 2; rank--) {
+    const cnt = _rankCounts[rank];
+    if (cnt === 4) {
+      quadRank = rank;
+    } else if (cnt === 3) {
+      if (trip1 === 0) trip1 = rank;
+      else trip2 = rank;
+    } else if (cnt === 2) {
+      if (pair1 === 0) pair1 = rank;
+      else if (pair2 === 0) pair2 = rank;
+    }
+  }
+
+  // 2. Four of a Kind
+  if (quadRank > 0) {
+    // Highest remaining card of any other rank
+    let kicker = 0;
+    for (let rank = 14; rank >= 2; rank--) {
+      if (rank !== quadRank && _rankCounts[rank] > 0) {
+        kicker = rank;
+        break;
+      }
+    }
+    return (HandRankType.FourOfAKind << 20) | (quadRank << 16) | (kicker << 12);
+  }
+
+  // 3. Full House
+  if (trip1 > 0 && (trip2 > 0 || pair1 > 0)) {
+    const fhPair = trip2 > pair1 ? trip2 : pair1;
+    return (HandRankType.FullHouse << 20) | (trip1 << 16) | (fhPair << 12);
+  }
+
+  // 4. Flush
+  if (flushSuit !== -1) {
+    const top5 = packTopBits(_suitMasks[flushSuit], 5);
+    return (HandRankType.Flush << 20) | top5;
+  }
+
+  // 5. Straight
+  const straightHigh = findStraightHigh(allRanksMask);
+  if (straightHigh > 0) {
+    return (HandRankType.Straight << 20) | (straightHigh << 16);
+  }
+
+  // 6. Three of a Kind
+  if (trip1 > 0) {
+    let k1 = 0;
+    let k2 = 0;
+    for (let rank = 14; rank >= 2; rank--) {
+      if (rank !== trip1 && _rankCounts[rank] > 0) {
+        if (k1 === 0) k1 = rank;
+        else { k2 = rank; break; }
+      }
+    }
+    return (HandRankType.ThreeOfAKind << 20) | (trip1 << 16) | (k1 << 12) | (k2 << 8);
+  }
+
+  // 7. Two Pair
+  if (pair1 > 0 && pair2 > 0) {
+    let kicker = 0;
+    for (let rank = 14; rank >= 2; rank--) {
+      if (rank !== pair1 && rank !== pair2 && _rankCounts[rank] > 0) {
+        kicker = rank;
+        break;
+      }
+    }
+    return (HandRankType.TwoPair << 20) | (pair1 << 16) | (pair2 << 12) | (kicker << 8);
+  }
+
+  // 8. One Pair
+  if (pair1 > 0) {
+    let k1 = 0;
+    let k2 = 0;
+    let k3 = 0;
+    for (let rank = 14; rank >= 2; rank--) {
+      if (rank !== pair1 && _rankCounts[rank] > 0) {
+        if (k1 === 0) k1 = rank;
+        else if (k2 === 0) k2 = rank;
+        else { k3 = rank; break; }
+      }
+    }
+    return (HandRankType.OnePair << 20) | (pair1 << 16) | (k1 << 12) | (k2 << 8) | (k3 << 4);
+  }
+
+  // 9. High Card
+  return (HandRankType.HighCard << 20) | packTopBits(allRanksMask, 5);
+}
+
+/**
+ * High-speed numeric 7-card evaluator taking Card arrays directly.
+ */
+export function evaluate7CardFast(holeCards: Card[], communityCards: Card[]): number {
+  const c0 = encodeCard(holeCards[0]);
+  const c1 = encodeCard(holeCards[1]);
+  const c2 = encodeCard(communityCards[0]);
+  const c3 = encodeCard(communityCards[1]);
+  const c4 = encodeCard(communityCards[2]);
+  const c5 = encodeCard(communityCards[3]);
+  const c6 = encodeCard(communityCards[4]);
+  return evaluate7CardFastEncoded(c0, c1, c2, c3, c4, c5, c6);
+}
