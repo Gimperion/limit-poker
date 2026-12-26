@@ -13,13 +13,28 @@ import {
   recordCompletedHand,
   getPlayerObservedRates,
 } from '../src/poker/sessionMemory.ts';
-import { AI_PROFILES } from '../src/poker/ai.ts';
+import { AI_PROFILES, getPreflopActionProbabilities } from '../src/poker/ai.ts';
+import type { AIProfile } from '../src/poker/ai.ts';
 import {
   evaluatePreflopSpot,
   DEFAULT_PREFLOP_TARGETS,
 } from '../src/poker/preflopModel.ts';
 import { estimateOpponentPreflopRange } from '../src/poker/rangeEstimator.ts';
 import { calculateRangeWeightedEquity } from '../src/poker/equity.ts';
+import {
+  createEmptySessionReview,
+  captureHeroDecisionSnapshot,
+  recordHeroDecisionSnapshot,
+  evaluateHeroDecision,
+  finalizeHandReview,
+  toggleHandBookmark,
+} from '../src/poker/handReview.ts';
+import {
+  buildHandReviewSystemPrompt,
+  buildDecisionTurnPrompt,
+  buildFinalWrapUpPrompt,
+} from '../src/poker/llmReview.ts';
+import { estimateAllOpponentRanges } from '../src/poker/rangeEstimator.ts';
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -272,6 +287,7 @@ function testFullSimulation(): void {
   let memory = createEmptySessionMemory();
   let totalFlopPlayers = 0;
   let flopsDealt = 0;
+  let epLimpReraises = 0;
 
   for (let h = 0; h < numHands; h++) {
     state = startHand(state);
@@ -281,12 +297,28 @@ function testFullSimulation(): void {
       flopsDealt++;
       totalFlopPlayers += state.sawFlopPlayerIds.length;
     }
+
+    // Count genuine EP limp-reraises (UTG/UTG+1 limped unopened, then 3-bet when raised behind)
+    for (const p of state.players) {
+      const pos = getSeatPosition(p.id, state.btnIndex);
+      if (pos !== 'UTG' && pos !== 'UTG+1') continue;
+      const preEvs = state.actionLog.filter(e => e.street === 'preflop' && e.seatIndex === p.id);
+      if (
+        preEvs.length >= 2 &&
+        preEvs[0].action === 'call' &&
+        preEvs[0].raisesCountBefore === 0 &&
+        preEvs.some((e, i) => i > 0 && e.action === 'raise' && e.raisesCountBefore >= 1)
+      ) {
+        epLimpReraises++;
+      }
+    }
+
     memory = recordCompletedHand(memory, state);
   }
 
   const avgPlayersPerFlop = flopsDealt > 0 ? totalFlopPlayers / flopsDealt : 0;
   console.log(`\n=== Full-Street 4/8 Limit Simulation (${numHands} hands) ===`);
-  console.log(`Flops dealt: ${flopsDealt}/${numHands} | Avg players per flop: ${avgPlayersPerFlop.toFixed(2)}`);
+  console.log(`Flops dealt: ${flopsDealt}/${numHands} | Avg players per flop: ${avgPlayersPerFlop.toFixed(2)} | EP Limp-Reraises: ${epLimpReraises} (${((epLimpReraises / numHands) * 100).toFixed(2)}% of hands)`);
 
   const byStyle = new Map<string, { vpip: number; pfr: number; af: number; foldToBet: number; wtsd: number; count: number }>();
   for (const p of state.players) {
@@ -325,8 +357,183 @@ function testFullSimulation(): void {
   assert(lp.wtsd / lp.count > tag.wtsd / tag.count, 'LP Calling Station should have higher WTSD than TAG');
   assert(lag.pfr / lag.count > tag.pfr / tag.count, 'LAG should have higher PFR than TAG');
   assert(getSeatPosition(0, 0) === 'BTN', 'Seat 0 with btn 0 should be BTN');
+  assert(epLimpReraises <= 40, `EP limp-reraises (${epLimpReraises}) should stay rare (<2% of hands)`);
 
   console.log('[PASS] Full-Street Simulation verified realistic 4/8 Limit dynamics & archetype separation!');
+}
+
+// =========================================================================
+// 6. Loose Preflop Quirks, Rare EP Limp-Reraises & Session Review Checks
+// =========================================================================
+function testLoosePreflopAndReview(): void {
+  const suitedLP: AIProfile = { ...AI_PROFILES[2], preflopQuirk: 'suited-lover' };
+  const paintLP: AIProfile = { ...AI_PROFILES[2], preflopQuirk: 'paint-chaser' };
+  const wildLAG: AIProfile = { ...AI_PROFILES[1], preflopQuirk: 'wild-card' };
+  const tag: AIProfile = { ...AI_PROFILES[0], preflopQuirk: 'balanced' };
+  const nit: AIProfile = { ...AI_PROFILES[3], preflopQuirk: 'balanced' };
+
+  const q2s: Card[] = [{ rank: 12, suit: 'S' }, { rank: 2, suit: 'S' }];
+  const k4o: Card[] = [{ rank: 13, suit: 'H' }, { rank: 4, suit: 'C' }];
+  const junk93o: Card[] = [{ rank: 9, suit: 'D' }, { rank: 3, suit: 'S' }];
+  const aa: Card[] = [{ rank: 14, suit: 'S' }, { rank: 14, suit: 'H' }];
+
+  const baseSpot = {
+    seatIndex: 5,
+    btnIndex: 0,
+    toCall: 4,
+    raisesCount: 0,
+    potSize: 10,
+    limpersBefore: 1,
+    playersEnteredBefore: 1,
+  };
+
+  // Suited-lover prefers Q2s over K4o; paint-chaser prefers K4o over Q2s
+  const suitedOnQ2s = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: suitedLP, holeCards: q2s }).fold;
+  const suitedOnK4o = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: suitedLP, holeCards: k4o }).fold;
+  const paintOnQ2s = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: paintLP, holeCards: q2s }).fold;
+  const paintOnK4o = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: paintLP, holeCards: k4o }).fold;
+
+  assert(suitedOnQ2s > suitedOnK4o + 0.15, `Suited-lover should strongly prefer Q2s (${suitedOnQ2s.toFixed(2)}) over K4o (${suitedOnK4o.toFixed(2)})`);
+  assert(paintOnK4o > suitedOnK4o + 0.10, `Paint-chaser should play K4o (${paintOnK4o.toFixed(2)}) much wider than suited-lover (${suitedOnK4o.toFixed(2)})`);
+  assert(paintOnQ2s < suitedOnQ2s, `Suited-lover should play Q2s wider than paint-chaser`);
+
+  // Wild loose player has non-trivial random limp rate on 93o, while Nit folds ~100%
+  const wildJunk = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: wildLAG, holeCards: junk93o }).fold;
+  const nitJunk = 1 - getPreflopActionProbabilities({ ...baseSpot, profile: nit, holeCards: junk93o }).fold;
+  assert(wildJunk >= 0.10, `Wild LAG should occasionally sneak in with 93o (got ${(wildJunk * 100).toFixed(1)}%)`);
+  assert(nitJunk < 0.01, `NIT should fold 93o almost 100% (got ${(nitJunk * 100).toFixed(1)}%)`);
+
+  // Rare EP limp-reraise with AA from UTG (seat 3 when btn is 0)
+  const utgOpenAA = getPreflopActionProbabilities({
+    profile: tag,
+    holeCards: aa,
+    seatIndex: 3,
+    btnIndex: 0,
+    toCall: 4,
+    raisesCount: 0,
+    potSize: 6,
+    limpersBefore: 0,
+    playersEnteredBefore: 0,
+  });
+  assert(utgOpenAA.call >= 0.15 && utgOpenAA.call <= 0.28, `UTG AA trap-limp rate should be ~20% (got ${(utgOpenAA.call * 100).toFixed(1)}%)`);
+
+  const utgSpringAA = getPreflopActionProbabilities({
+    profile: tag,
+    holeCards: aa,
+    seatIndex: 3,
+    btnIndex: 0,
+    toCall: 4,
+    raisesCount: 1,
+    potSize: 18,
+    limpersBefore: 0,
+    playersEnteredBefore: 2,
+    alreadyRaisedPreflop: false,
+    alreadyInvested: 4,
+  });
+  assert(utgSpringAA.raise >= 0.85, `UTG AA after limping & facing a raise should 3-bet >=85% (got ${(utgSpringAA.raise * 100).toFixed(1)}%)`);
+
+  // Hand Review flagging check
+  let st = createInitialState();
+  st = startHand(st);
+  st.players[0].holeCards = [{ rank: 9, suit: 'S' }, { rank: 3, suit: 'H' }];
+  st.currentBet = 8;
+  st.raisesCount = 1;
+  st.actionLog.push({
+    seatIndex: 3,
+    playerName: 'Test',
+    position: 'UTG',
+    street: 'preflop',
+    action: 'raise',
+    amount: 8,
+    potBefore: 6,
+    currentBetBefore: 4,
+    raisesCountBefore: 0,
+    raisesCountAfter: 1,
+    facingToCall: 4,
+    isCheckRaise: false,
+    isDonkBet: false,
+    limpersBefore: 0,
+    activePlayersBefore: 8,
+    playersEnteredBefore: 0,
+  });
+  const looseFlag = evaluateHeroDecision({
+    state: st,
+    action: 'call',
+    heroTargets: DEFAULT_PREFLOP_TARGETS,
+    opponentRanges: {},
+  });
+  assert(looseFlag !== null && looseFlag.category === 'loose-preflop', `Expected loose-preflop flag for cold-calling UTG raise with 93o`);
+
+  // Bookmark promotion check (Hero folds, fast-forward completes the hand, then bookmark promotes it)
+  st.players[0].isActive = false;
+  const completed = fastForwardHand(st, 1.0);
+  assert(completed.currentStreet === 'complete', 'Fast-forward after Hero fold should complete hand');
+  let rev = createEmptySessionReview();
+  rev = finalizeHandReview(rev, completed);
+  rev = toggleHandBookmark(rev, completed.handCount);
+  assert(rev.notableHands.some(h => h.handCount === completed.handCount && h.isBookmarked), 'Bookmarking lastCompletedHand should add it to notableHands');
+
+  // Multi-turn LLM review prompt & spoiler-free snapshot verification
+  let llmSt = createInitialState();
+  llmSt = startHand(llmSt);
+  llmSt.players[0].holeCards = [{ rank: 14, suit: 'S' }, { rank: 13, suit: 'C' }];
+  const preRanges = estimateAllOpponentRanges(llmSt);
+  const snap1 = captureHeroDecisionSnapshot({
+    state: llmSt,
+    action: 'raise',
+    heroTargets: DEFAULT_PREFLOP_TARGETS,
+    opponentRanges: preRanges,
+    turnIndex: 1,
+    lastActionLogIndex: 0,
+  });
+  assert(snap1 !== null && snap1.street === 'preflop', 'Should capture Turn 1 preflop snapshot');
+
+  // Simulate advancing to flop with 2 active opponents
+  llmSt.currentStreet = 'flop';
+  llmSt.communityCards = [
+    { rank: 14, suit: 'H' },
+    { rank: 8, suit: 'C' },
+    { rank: 3, suit: 'D' },
+  ];
+  llmSt.pot = 26;
+  llmSt.currentBet = 4;
+  llmSt.raisesCount = 1;
+  llmSt.players[1].isActive = true;
+  llmSt.players[2].isActive = true;
+  for (let i = 3; i < 8; i++) llmSt.players[i].isActive = false;
+  const flopRanges = estimateAllOpponentRanges(llmSt);
+  const snap2 = captureHeroDecisionSnapshot({
+    state: llmSt,
+    action: 'raise',
+    heroTargets: DEFAULT_PREFLOP_TARGETS,
+    opponentRanges: flopRanges,
+    turnIndex: 2,
+    lastActionLogIndex: snap1!.actionLogIndexAtDecision,
+  });
+  assert(snap2 !== null && snap2.street === 'flop' && snap2.postflopMath !== undefined, 'Should capture Turn 2 flop snapshot with postflop math');
+
+  let llmRev = createEmptySessionReview();
+  llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap1, snap1!.actionLogIndexAtDecision);
+  llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap2, llmSt.actionLog.length);
+  llmSt.players[0].isActive = false;
+  const llmDone = fastForwardHand(llmSt, 1.0);
+  llmRev = finalizeHandReview(llmRev, llmDone);
+  const reviewedHand = llmRev.lastCompletedHand!;
+
+  const sysPrompt = buildHandReviewSystemPrompt(reviewedHand);
+  assert(sysPrompt.includes('$4/$8 Fixed-Limit'), 'System prompt should describe 4/8 Fixed-Limit rules');
+
+  const turn1Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap1!, blindMode: true });
+  assert(!turn1Blind.includes('Board:') && turn1Blind.includes('Blind Spot Analysis'), 'Turn 1 blind prompt must have no flop spoilers and hide Hero action');
+
+  const turn2Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap2!, blindMode: true, prevSnapshot: snap1! });
+  assert(turn2Blind.includes('Resolution of Turn 1') && turn2Blind.includes('Estimated Preflop Ranges') && turn2Blind.includes('Range-Weighted Equity'),
+    'Turn 2 flop prompt should reveal Turn 1 action and include opponent ranges + postflop equity');
+
+  const wrapPrompt = buildFinalWrapUpPrompt(reviewedHand, true);
+  assert(wrapPrompt.includes('Final Outcome & Wrap-Up'), 'Final wrap-up prompt should summarize hand outcome');
+
+  console.log(`[PASS] Loose Preflop Quirks, Rare EP Limp-Reraises (UTG AA trap ${(utgOpenAA.call * 100).toFixed(0)}% → 3-bet ${(utgSpringAA.raise * 100).toFixed(0)}%), Session Review & Multi-Turn LLM Prompts verified.`);
 }
 
 testFastEvaluator();
@@ -334,3 +541,4 @@ testHandAnalysis();
 testPreflopModel();
 testRangeAndEquity();
 testFullSimulation();
+testLoosePreflopAndReview();

@@ -147,7 +147,9 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({
                   >
                     <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>Seat {p.id}: {p.name}</span>
                     <span style={{ color: 'var(--text-muted)', fontSize: '0.64rem' }}>
-                      {p.profile.style} · Mem {Math.round(p.profile.historyAwareness * 100)}%
+                      {p.profile.style}
+                      {p.profile.preflopQuirk && p.profile.preflopQuirk !== 'balanced' ? ` (${p.profile.preflopQuirk})` : ''}
+                      {' · '}Mem {Math.round(p.profile.historyAwareness * 100)}%
                     </span>
                   </div>
                 );

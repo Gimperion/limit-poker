@@ -6,6 +6,13 @@ import { analyzePostFlopHand } from './handAnalysis';
 import type { SessionMemory } from './sessionMemory';
 import { getPlayerObservedRates } from './sessionMemory';
 
+export type PreflopQuirk =
+  | 'balanced'
+  | 'suited-lover'
+  | 'paint-chaser'
+  | 'connector-gambler'
+  | 'wild-card';
+
 export interface AIProfile {
   name: string;
   style: 'TAG' | 'LAG' | 'TP' | 'LP' | 'STANDARD' | 'NIT';
@@ -15,6 +22,7 @@ export interface AIProfile {
   randomnessFactor: number;   // Amount of random variance (noise) in hand selection
   postFlopAggression: number; // 0.0 (passive) to 1.0 (very aggressive)
   historyAwareness: number;   // 0.0 (none) to 1.0 (highly aware)
+  preflopQuirk?: PreflopQuirk; // Recreational preflop hand-taste distortion (for loose/rec styles)
 }
 
 export const AI_PROFILES: AIProfile[] = [
@@ -27,6 +35,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.0,
     postFlopAggression: 0.75,
     historyAwareness: 0.90,
+    preflopQuirk: 'balanced',
   },
   {
     name: 'Maniac Mike',
@@ -37,6 +46,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.4,
     postFlopAggression: 0.90,
     historyAwareness: 0.20,
+    preflopQuirk: 'wild-card',
   },
   {
     name: 'Calling Station Carl',
@@ -47,6 +57,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.0,
     postFlopAggression: 0.15,
     historyAwareness: 0.20,
+    preflopQuirk: 'suited-lover',
   },
   {
     name: 'Rock Rocky',
@@ -57,6 +68,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 0.5,
     postFlopAggression: 0.40,
     historyAwareness: 0.70,
+    preflopQuirk: 'balanced',
   },
   {
     name: 'Position Pete',
@@ -67,6 +79,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.0,
     postFlopAggression: 0.80,
     historyAwareness: 0.80,
+    preflopQuirk: 'balanced',
   },
   {
     name: 'Normal Ned',
@@ -77,6 +90,7 @@ export const AI_PROFILES: AIProfile[] = [
     randomnessFactor: 1.2,
     postFlopAggression: 0.50,
     historyAwareness: 0.40,
+    preflopQuirk: 'balanced',
   },
 ];
 
@@ -208,6 +222,72 @@ function getPreflopHandContextBonus(
   return bonus;
 }
 
+/**
+ * Recreational hand-taste distortion so loose players with ~50-70% VPIP do NOT
+ * simply play the deterministic top 50-70% by Chen score.
+ * Produces believable live-table tendencies ("any two suited", "any paint", "any connector/gap",
+ * or chaotic wild-card play) while keeping the model pure & consistent with rangeEstimator.ts.
+ */
+function getPreflopQuirkAdjustment(cards: Card[], profile: AIProfile, rawChen: number): number {
+  const quirk = profile.preflopQuirk ?? 'balanced';
+  if (quirk === 'balanced' || cards.length !== 2) return 0;
+
+  const strength =
+    profile.style === 'LP' || profile.style === 'LAG'
+      ? 1.0
+      : profile.style === 'STANDARD'
+        ? 0.55
+        : 0;
+  if (strength === 0) return 0;
+
+  const r1 = Math.max(cards[0].rank, cards[1].rank);
+  const r2 = Math.min(cards[0].rank, cards[1].rank);
+  const isPair = r1 === r2;
+  const isSuited = cards[0].suit === cards[1].suit;
+  const gap = isPair ? 0 : r1 - r2 - 1;
+
+  let adj = 0;
+
+  if (quirk === 'suited-lover') {
+    // "It was suited!" — loves Q2s, J3s, 94s, 83s; cools off on mediocre offsuit hands
+    if (isSuited && !isPair) {
+      adj += gap >= 2 ? 3.1 : 2.2;
+    } else if (!isPair && r2 < 10) {
+      adj -= 1.2;
+    }
+  } else if (quirk === 'paint-chaser') {
+    // Loves any Ace, King, Queen, or Jack regardless of kicker; undervalues small suited connectors
+    if (!isPair && r1 >= 11) {
+      if (r2 <= 8) adj += 2.3;
+      else if (r2 <= 10) adj += 1.2;
+    } else if (!isPair && r1 <= 9) {
+      adj -= isSuited && gap <= 1 ? 1.9 : 1.1;
+    }
+  } else if (quirk === 'connector-gambler') {
+    // Loves connected & 1-to-2 gap cards (85o, 96o, 74s, T7o); less excited by disconnected rags
+    if (!isPair && gap <= 1 && r1 <= 11) {
+      adj += 2.5;
+    } else if (!isPair && gap === 2 && r1 <= 12) {
+      adj += 1.9;
+    } else if (!isPair && r1 >= 11 && r1 <= 13 && gap >= 4) {
+      adj -= 1.6;
+    }
+  } else if (quirk === 'wild-card') {
+    // Compresses Chen differentiation so marginal/junk hands blend together unpredictably
+    if (rawChen < 9.5) {
+      adj += (4.8 - rawChen) * 0.34;
+    }
+    if (isSuited && gap >= 2 && r1 <= 11) adj += 1.1;
+  }
+
+  return adj * strength;
+}
+
+function isEarlyPreflopSeat(seatIndex: number, btnIndex: number, tableSize = 8): boolean {
+  const dist = (seatIndex - btnIndex + tableSize) % tableSize;
+  return dist === 3 || dist === 4; // UTG or UTG+1
+}
+
 export interface PreflopProbabilityParams {
   profile: AIProfile;
   holeCards: Card[];
@@ -258,7 +338,8 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     effectiveRaisesForContext,
     playersEnteredBefore
   );
-  const effectiveScore = rawChen + contextBonus;
+  const quirkBonus = getPreflopQuirkAdjustment(holeCards, profile, rawChen);
+  const effectiveScore = rawChen + contextBonus + quirkBonus;
 
   const posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
 
@@ -326,12 +407,32 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   }
 
   // Soft probabilistic cutoffs via logistic sigmoid.
-  // Use a tighter temperature on raises so preflop aggression is much less likely to be sampled from weak/marginal tails.
-  const callTemp = Math.max(0.55, profile.randomnessFactor * 0.72);
+  // Loose styles (LP / LAG) use a noticeably wider call temperature so their range is diffuse
+  // rather than a razor-sharp "top X% by Chen score" cliff.
+  const isLooseStyle = profile.style === 'LP' || profile.style === 'LAG';
+  const callTemp = isLooseStyle
+    ? Math.max(1.30, profile.randomnessFactor * 1.38)
+    : profile.style === 'STANDARD'
+      ? Math.max(0.75, profile.randomnessFactor * 0.86)
+      : Math.max(0.55, profile.randomnessFactor * 0.72);
   const raiseTemp = Math.max(0.36, profile.randomnessFactor * 0.44);
 
   let pContinue = toCall === 0 ? 1.0 : sigmoid((effectiveScore - callThreshold) / callTemp);
   let pRaiseRaw = isCapped ? 0 : sigmoid((effectiveScore - raiseThreshold) / raiseTemp);
+
+  // Diffuse recreational mixture noise for loose players (LP / LAG):
+  // Allows occasional non-top-70% hands to sneak into limped/single-bet pots while also
+  // letting middling hands occasionally fold, breaking pure Chen monotonicity.
+  if (isLooseStyle && toCall > 0 && !alreadyRaisedPreflop && raisesCount <= 1 && rawChen < 11) {
+    const baseMix = profile.preflopQuirk === 'wild-card' ? 0.24 : 0.16;
+    const mixWeight = raisesCount === 0
+      ? baseMix
+      : alreadyInvested >= 4
+        ? baseMix * 0.65
+        : baseMix * 0.40;
+    const diffuseTarget = raisesCount === 0 ? 0.50 : 0.34;
+    pContinue = (1 - mixWeight) * pContinue + mixWeight * diffuseTarget;
+  }
 
   // Preflop raisers facing 1 extra small bet ($4) in 4/8 Limit virtually always call (pot odds 4.5:1+)
   if (alreadyRaisedPreflop && toCall > 0 && toCall <= 4) {
@@ -341,6 +442,37 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   // Calling stations (LP) rarely raise preflop except true premiums
   if (profile.style === 'LP' && rawChen < 12) {
     pRaiseRaw *= 0.20;
+  }
+
+  // =========================================================================
+  // RARE EARLY-POSITION LIMP-RERAISE TRAP (Classic Live 4/8 Limit Move)
+  // =========================================================================
+  if (holeCards.length === 2 && isEarlyPreflopSeat(seatIndex, btnIndex, 8) && !alreadyRaisedPreflop && toCall > 0 && !isCapped) {
+    const r1 = Math.max(holeCards[0].rank, holeCards[1].rank);
+    const r2 = Math.min(holeCards[0].rank, holeCards[1].rank);
+    const isSuited = holeCards[0].suit === holeCards[1].suit;
+    const isTopMonster = r1 === r2 && r1 >= 13; // AA, KK
+    const isSecondaryTrap = (r1 === r2 && r1 === 12) || (r1 === 14 && r2 === 13 && isSuited); // QQ, AKs
+
+    if (raisesCount === 0 && limpersBefore === 0 && alreadyInvested === 0) {
+      // Phase 1: Rarely limp unopened from UTG / UTG+1 with a monster intending to limp-reraise
+      let trapLimpFreq = 0;
+      if (isTopMonster) {
+        trapLimpFreq = profile.style === 'NIT' ? 0.14 : 0.20;
+      } else if (isSecondaryTrap) {
+        trapLimpFreq = profile.style === 'NIT' ? 0.04 : 0.08;
+      }
+      if (trapLimpFreq > 0 && profile.style !== 'LP') {
+        pRaiseRaw *= 1 - trapLimpFreq;
+      }
+    } else if (raisesCount === 1 && alreadyInvested >= 4) {
+      // Phase 2: Action was raised behind our EP limp — spring the 3-bet trap!
+      if (isTopMonster) {
+        pRaiseRaw = Math.max(pRaiseRaw, profile.style === 'LP' ? 0.55 : 0.90);
+      } else if (isSecondaryTrap) {
+        pRaiseRaw = Math.max(pRaiseRaw, profile.style === 'LP' ? 0.30 : 0.72);
+      }
+    }
   }
 
   // When continuing is free (BB option), raise probability is bounded cleanly
@@ -1148,6 +1280,26 @@ export function getRandomAIProfile(name?: string): AIProfile {
 
   const ranges = STYLE_RANGES[style];
 
+  // Assign recreational preflop hand-taste quirks (heaviest on LP/LAG, light on STANDARD)
+  let preflopQuirk: PreflopQuirk = 'balanced';
+  const qRoll = Math.random();
+  if (style === 'LP') {
+    if (qRoll < 0.35) preflopQuirk = 'suited-lover';
+    else if (qRoll < 0.65) preflopQuirk = 'paint-chaser';
+    else if (qRoll < 0.85) preflopQuirk = 'connector-gambler';
+    else preflopQuirk = 'wild-card';
+  } else if (style === 'LAG') {
+    if (qRoll < 0.35) preflopQuirk = 'wild-card';
+    else if (qRoll < 0.65) preflopQuirk = 'connector-gambler';
+    else if (qRoll < 0.90) preflopQuirk = 'suited-lover';
+    else preflopQuirk = 'paint-chaser';
+  } else if (style === 'STANDARD') {
+    if (qRoll < 0.55) preflopQuirk = 'balanced';
+    else if (qRoll < 0.70) preflopQuirk = 'suited-lover';
+    else if (qRoll < 0.85) preflopQuirk = 'paint-chaser';
+    else preflopQuirk = 'connector-gambler';
+  }
+
   return {
     name: name || 'AI Player',
     style,
@@ -1157,6 +1309,7 @@ export function getRandomAIProfile(name?: string): AIProfile {
     randomnessFactor: sample(ranges.randomnessFactor, 1),
     postFlopAggression: sample(ranges.postFlopAggression, 2),
     historyAwareness: sample(ranges.historyAwareness, 2),
+    preflopQuirk,
   };
 }
 

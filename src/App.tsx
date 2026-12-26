@@ -6,6 +6,7 @@ import { PokerTable } from './components/PokerTable';
 import { TrainingSidebar } from './components/TrainingSidebar';
 import { StatsPanel } from './components/StatsPanel';
 import { SettingsPanel } from './components/SettingsPanel';
+import { LLMHandReviewModal } from './components/LLMHandReviewModal';
 
 import {
   createInitialState,
@@ -26,11 +27,21 @@ import {
   saveHeroPreflopTargets,
 } from './poker/preflopModel';
 import type { HeroPreflopTargets } from './poker/preflopModel';
+import {
+  createEmptySessionReview,
+  startPendingHandReview,
+  captureHeroDecisionSnapshot,
+  recordHeroDecisionSnapshot,
+  finalizeHandReview,
+  toggleHandBookmark,
+} from './poker/handReview';
+import type { ReviewedHand, SessionReviewState } from './poker/handReview';
 import { estimateAllOpponentRanges } from './poker/rangeEstimator';
 
 interface SimState {
   gameState: GameState;
   sessionMemory: SessionMemory;
+  sessionReview: SessionReviewState;
 }
 
 const HERO_AUTO_PROFILE = {
@@ -48,8 +59,9 @@ export const App: React.FC = () => {
   const [simState, setSimState] = useState<SimState>(() => ({
     gameState: createInitialState(),
     sessionMemory: createEmptySessionMemory(),
+    sessionReview: createEmptySessionReview(),
   }));
-  const { gameState, sessionMemory } = simState;
+  const { gameState, sessionMemory, sessionReview } = simState;
 
   const [speed, setSpeed] = useState<number>(800);
   const [autoPlayHero, setAutoPlayHero] = useState<boolean>(false);
@@ -59,6 +71,9 @@ export const App: React.FC = () => {
   const [historyAwarenessScale, setHistoryAwarenessScale] = useState<number>(1.0);
   const [debugMode, setDebugMode] = useState<boolean>(false);
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
+  const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
+  // Session-only in-memory OpenRouter API key (never persisted to localStorage)
+  const [openRouterSessionKey, setOpenRouterSessionKey] = useState<string>('');
 
   const nextHandTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -67,19 +82,35 @@ export const App: React.FC = () => {
     saveHeroPreflopTargets(next);
   }, []);
 
-  // Atomically update gameState and record completed hand stats into sessionMemory
-  const commitTransition = useCallback((fn: (prev: SimState) => GameState) => {
-    setSimState(prev => {
-      const nextGame = fn(prev);
-      const nextMemory =
-        nextGame.currentStreet === 'complete'
-          ? recordCompletedHand(prev.sessionMemory, nextGame)
-          : prev.sessionMemory;
-      return { gameState: nextGame, sessionMemory: nextMemory };
-    });
-  }, []);
+  // Atomically update gameState, sessionMemory, and sessionReview
+  const commitTransition = useCallback(
+    (
+      fn: (prev: SimState) => {
+        nextGame: GameState;
+        nextReview?: SessionReviewState;
+      }
+    ) => {
+      setSimState(prev => {
+        const { nextGame, nextReview: customReview } = fn(prev);
+        let nextReview = customReview ?? prev.sessionReview;
+        const nextMemory =
+          nextGame.currentStreet === 'complete'
+            ? recordCompletedHand(prev.sessionMemory, nextGame)
+            : prev.sessionMemory;
+        if (nextGame.currentStreet === 'complete') {
+          nextReview = finalizeHandReview(nextReview, nextGame);
+        }
+        return {
+          gameState: nextGame,
+          sessionMemory: nextMemory,
+          sessionReview: nextReview,
+        };
+      });
+    },
+    []
+  );
 
-  // Reset all players' stack sizes to $400 and clear session memory
+  // Reset all players' stack sizes to $400 and clear session stats & review
   const handleResetChips = useCallback(() => {
     setSimState(prev => ({
       gameState: {
@@ -87,6 +118,15 @@ export const App: React.FC = () => {
         players: prev.gameState.players.map(p => ({ ...p, chips: 400 })),
       },
       sessionMemory: createEmptySessionMemory(),
+      sessionReview: createEmptySessionReview(),
+    }));
+  }, []);
+
+  // Toggle manual bookmark on a hand in Session Review
+  const handleToggleBookmark = useCallback((handCount: number) => {
+    setSimState(prev => ({
+      ...prev,
+      sessionReview: toggleHandBookmark(prev.sessionReview, handCount),
     }));
   }, []);
 
@@ -96,28 +136,59 @@ export const App: React.FC = () => {
       clearTimeout(nextHandTimeoutRef.current);
       nextHandTimeoutRef.current = null;
     }
-    commitTransition(prev => startHand(prev.gameState));
+    commitTransition(prev => {
+      const heroStartChips = prev.gameState.players[0].chips <= 0 ? 400 : prev.gameState.players[0].chips;
+      const nextGame = startHand(prev.gameState);
+      const nextReview = startPendingHandReview(prev.sessionReview, nextGame.handCount, heroStartChips);
+      return { nextGame, nextReview };
+    });
   }, [commitTransition]);
 
-  // Perform a user action (Hero turn)
+  // Perform a manual user action (Hero turn) + capture full decision snapshot for Session & AI Review
   const handleHeroAction = useCallback(
     (action: 'fold' | 'call' | 'raise') => {
       commitTransition(prev => {
+        const currentRanges = estimateAllOpponentRanges(prev.gameState);
+        const pendingSameHand =
+          prev.sessionReview.pending &&
+          prev.sessionReview.pending.handCount === prev.gameState.handCount
+            ? prev.sessionReview.pending
+            : null;
+        const turnIndex = (pendingSameHand?.decisionSnapshots.length ?? 0) + 1;
+        const lastActionLogIndex = pendingSameHand?.lastActionLogIndex ?? 0;
+
+        const snapshot = captureHeroDecisionSnapshot({
+          state: prev.gameState,
+          action,
+          heroTargets,
+          opponentRanges: currentRanges,
+          turnIndex,
+          lastActionLogIndex,
+        });
+
         const afterHero = processAction(prev.gameState, action);
-        if (action === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete') {
-          return fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory);
-        }
-        return afterHero;
+        const nextReview = recordHeroDecisionSnapshot(
+          prev.sessionReview,
+          prev.gameState,
+          snapshot,
+          afterHero.actionLog.length
+        );
+
+        const nextGame =
+          action === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete'
+            ? fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory)
+            : afterHero;
+        return { nextGame, nextReview };
       });
     },
-    [commitTransition, autoFastForwardOnFold, historyAwarenessScale]
+    [commitTransition, autoFastForwardOnFold, historyAwarenessScale, heroTargets]
   );
 
   // Manual Fast-Forward when Hero folded
   const handleFastForward = useCallback(() => {
-    commitTransition(prev =>
-      fastForwardHand(prev.gameState, historyAwarenessScale, prev.sessionMemory)
-    );
+    commitTransition(prev => ({
+      nextGame: fastForwardHand(prev.gameState, historyAwarenessScale, prev.sessionMemory),
+    }));
   }, [commitTransition, historyAwarenessScale]);
 
   // Memoize opponent preflop ranges (only recomputes when preflop actions or known dead cards change)
@@ -135,7 +206,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const isComplete = gameState.currentStreet === 'complete';
     if (isComplete) {
-      if (autoNextHand) {
+      if (autoNextHand && !reviewingHand) {
         nextHandTimeoutRef.current = setTimeout(() => {
           handleStartHand();
         }, 2200);
@@ -158,15 +229,15 @@ export const App: React.FC = () => {
     if (isAITurn || isAutoHeroTurn) {
       const timer = setTimeout(() => {
         if (isAITurn) {
-          commitTransition(prev =>
-            triggerAIAction(prev.gameState, historyAwarenessScale, prev.sessionMemory)
-          );
+          commitTransition(prev => ({
+            nextGame: triggerAIAction(prev.gameState, historyAwarenessScale, prev.sessionMemory),
+          }));
         } else {
           commitTransition(prev => {
             const g = prev.gameState;
             const heroPlayer = g.players[0];
             if (g.activePlayerIndex !== 0 || g.currentStreet === 'complete' || g.currentStreet === 'showdown') {
-              return g;
+              return { nextGame: g };
             }
             const isPreflop = g.currentStreet === 'preflop';
             const isFlop = g.currentStreet === 'flop';
@@ -193,10 +264,11 @@ export const App: React.FC = () => {
             });
 
             const afterHero = processAction(g, decision);
-            if (decision === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete') {
-              return fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory);
-            }
-            return afterHero;
+            const nextGame =
+              decision === 'fold' && autoFastForwardOnFold && afterHero.currentStreet !== 'complete'
+                ? fastForwardHand(afterHero, historyAwarenessScale, prev.sessionMemory)
+                : afterHero;
+            return { nextGame };
           });
         }
       }, speed);
@@ -216,9 +288,16 @@ export const App: React.FC = () => {
     autoNextHand,
     autoFastForwardOnFold,
     historyAwarenessScale,
+    reviewingHand,
     commitTransition,
     handleStartHand,
   ]);
+
+  const lastHandForAIReview =
+    sessionReview.lastCompletedHand &&
+    sessionReview.lastCompletedHand.decisionSnapshots.length > 0
+      ? sessionReview.lastCompletedHand
+      : null;
 
   return (
     <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -264,6 +343,9 @@ export const App: React.FC = () => {
           onAction={handleHeroAction}
           onStartHand={handleStartHand}
           onFastForward={handleFastForward}
+          onOpenAIReview={
+            lastHandForAIReview ? () => setReviewingHand(lastHandForAIReview) : undefined
+          }
           opponentRanges={opponentRanges}
           debugMode={debugMode}
         />
@@ -302,8 +384,20 @@ export const App: React.FC = () => {
           heroTargets={heroTargets}
           onUpdateTargets={handleUpdateTargets}
           heroStats={sessionMemory.hero}
+          reviewState={sessionReview}
+          onToggleBookmark={handleToggleBookmark}
+          onOpenAIReview={hand => setReviewingHand(hand)}
         />
       </aside>
+
+      {reviewingHand && (
+        <LLMHandReviewModal
+          hand={reviewingHand}
+          sessionApiKey={openRouterSessionKey}
+          onChangeSessionApiKey={setOpenRouterSessionKey}
+          onClose={() => setReviewingHand(null)}
+        />
+      )}
     </div>
   );
 };

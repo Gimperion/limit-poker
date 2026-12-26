@@ -1,9 +1,38 @@
 import type React from 'react';
 import { useEffect, useRef } from 'react';
 import { ScrollText } from 'lucide-react';
+import type { Suit } from '../poker/deck';
+import { SuitIcon } from './PlayingCard';
 
 interface HandHistoryProps {
   logs: string[];
+}
+
+const SUIT_CHAR_MAP: Record<string, Suit> = {
+  '♥': 'H',
+  '♦': 'D',
+  '♣': 'C',
+  '♠': 'S',
+};
+
+const CARD_TOKEN_REGEX = /(\b(?:10|[2-9AJQK])[♥♦♣♠])/g;
+
+function renderFormattedLogLine(line: string): React.ReactNode {
+  const parts = line.split(CARD_TOKEN_REGEX);
+  if (parts.length === 1) return line;
+  return parts.map((part, i) => {
+    const lastChar = part.slice(-1);
+    const suit = SUIT_CHAR_MAP[lastChar];
+    if (!suit) return <span key={i}>{part}</span>;
+    const rank = part.slice(0, -1);
+    const isRed = suit === 'H' || suit === 'D';
+    return (
+      <span key={i} className={`log-card-token ${isRed ? 'suit-red' : 'suit-black'}`}>
+        <span>{rank}</span>
+        <SuitIcon suit={suit} size={11} />
+      </span>
+    );
+  });
 }
 
 export const HandHistory: React.FC<HandHistoryProps> = ({ logs }) => {
@@ -32,7 +61,7 @@ export const HandHistory: React.FC<HandHistoryProps> = ({ logs }) => {
       <div className="log-scroll" ref={scrollRef}>
         {logs.map((log, idx) => (
           <div key={idx} className={getLogClass(log)}>
-            {log}
+            {renderFormattedLogLine(log)}
           </div>
         ))}
         {logs.length === 0 && (

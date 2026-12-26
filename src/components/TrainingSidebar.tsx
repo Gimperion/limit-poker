@@ -1,11 +1,13 @@
 import type React from 'react';
 import { useState } from 'react';
-import { BarChart3, ScrollText } from 'lucide-react';
+import { BarChart3, ScrollText, ClipboardCheck } from 'lucide-react';
 import type { GameState } from '../poker/gameEngine';
 import type { HeroPreflopTargets } from '../poker/preflopModel';
 import type { OpponentRangeEstimate } from '../poker/rangeEstimator';
 import type { HeroSessionStats } from '../poker/sessionMemory';
+import type { ReviewedHand, SessionReviewState } from '../poker/handReview';
 import { LiveStatsPanel } from './LiveStatsPanel';
+import { SessionReviewPanel } from './SessionReviewPanel';
 import { HandHistory } from './HandHistory';
 
 interface TrainingSidebarProps {
@@ -14,9 +16,12 @@ interface TrainingSidebarProps {
   heroTargets: HeroPreflopTargets;
   onUpdateTargets: (next: HeroPreflopTargets) => void;
   heroStats: HeroSessionStats;
+  reviewState: SessionReviewState;
+  onToggleBookmark: (handCount: number) => void;
+  onOpenAIReview: (hand: ReviewedHand) => void;
 }
 
-type SidebarTab = 'live-stats' | 'hand-history';
+type SidebarTab = 'live-stats' | 'review' | 'hand-history';
 
 export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
   gameState,
@@ -24,12 +29,16 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
   heroTargets,
   onUpdateTargets,
   heroStats,
+  reviewState,
+  onToggleBookmark,
+  onOpenAIReview,
 }) => {
   const [activeTab, setActiveTab] = useState<SidebarTab>('live-stats');
+  const notableCount = reviewState.notableHands.length;
 
   return (
     <div className="training-sidebar">
-      <div className="sidebar-tabs" role="tablist">
+      <div className="sidebar-tabs sidebar-tabs-3" role="tablist">
         <button
           type="button"
           role="tab"
@@ -37,8 +46,19 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
           className={`sidebar-tab-btn ${activeTab === 'live-stats' ? 'active' : ''}`}
           onClick={() => setActiveTab('live-stats')}
         >
-          <BarChart3 size={15} />
+          <BarChart3 size={14} />
           <span>Live Stats</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'review'}
+          className={`sidebar-tab-btn ${activeTab === 'review' ? 'active' : ''}`}
+          onClick={() => setActiveTab('review')}
+        >
+          <ClipboardCheck size={14} />
+          <span>Review</span>
+          {notableCount > 0 && <span className="sidebar-tab-badge">{notableCount}</span>}
         </button>
         <button
           type="button"
@@ -47,8 +67,8 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
           className={`sidebar-tab-btn ${activeTab === 'hand-history' ? 'active' : ''}`}
           onClick={() => setActiveTab('hand-history')}
         >
-          <ScrollText size={15} />
-          <span>Hand History</span>
+          <ScrollText size={14} />
+          <span>History</span>
         </button>
       </div>
 
@@ -60,6 +80,15 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
             heroTargets={heroTargets}
             onUpdateTargets={onUpdateTargets}
             heroStats={heroStats}
+          />
+        ) : activeTab === 'review' ? (
+          <SessionReviewPanel
+            reviewState={reviewState}
+            gameState={gameState}
+            heroStats={heroStats}
+            heroTargets={heroTargets}
+            onToggleBookmark={onToggleBookmark}
+            onOpenAIReview={onOpenAIReview}
           />
         ) : (
           <HandHistory logs={gameState.handHistory} />
