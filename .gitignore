@@ -12,6 +12,7 @@ dist
 dist-ssr
 .env
 *.local
+data/llm-reviews/
 
 # Editor directories and files
 .vscode/*

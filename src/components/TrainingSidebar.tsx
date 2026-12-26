@@ -6,6 +6,7 @@ import type { HeroPreflopTargets } from '../poker/preflopModel';
 import type { OpponentRangeEstimate } from '../poker/rangeEstimator';
 import type { HeroSessionStats } from '../poker/sessionMemory';
 import type { ReviewedHand, SessionReviewState } from '../poker/handReview';
+import type { SavedLLMReview } from '../poker/llmReview';
 import { LiveStatsPanel } from './LiveStatsPanel';
 import { SessionReviewPanel } from './SessionReviewPanel';
 import { HandHistory } from './HandHistory';
@@ -17,6 +18,7 @@ interface TrainingSidebarProps {
   onUpdateTargets: (next: HeroPreflopTargets) => void;
   heroStats: HeroSessionStats;
   reviewState: SessionReviewState;
+  savedLLMReviews: Record<string, SavedLLMReview>;
   onToggleBookmark: (handCount: number) => void;
   onOpenAIReview: (hand: ReviewedHand) => void;
 }
@@ -30,11 +32,13 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
   onUpdateTargets,
   heroStats,
   reviewState,
+  savedLLMReviews,
   onToggleBookmark,
   onOpenAIReview,
 }) => {
   const [activeTab, setActiveTab] = useState<SidebarTab>('live-stats');
-  const notableCount = reviewState.notableHands.length;
+  const savedAICount = Object.keys(savedLLMReviews).length;
+  const notableCount = Math.max(reviewState.notableHands.length, savedAICount);
 
   return (
     <div className="training-sidebar">
@@ -84,6 +88,7 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
         ) : activeTab === 'review' ? (
           <SessionReviewPanel
             reviewState={reviewState}
+            savedLLMReviews={savedLLMReviews}
             gameState={gameState}
             heroStats={heroStats}
             heroTargets={heroTargets}

@@ -22,10 +22,13 @@ import {
   LEAK_LABELS,
   getPositionalVpipDriftAlerts,
 } from '../poker/handReview';
+import type { SavedLLMReview } from '../poker/llmReview';
+import { getHandReviewKey } from '../poker/llmReview';
 import { InlineCardPill } from './PlayingCard';
 
 interface SessionReviewPanelProps {
   reviewState: SessionReviewState;
+  savedLLMReviews: Record<string, SavedLLMReview>;
   gameState: GameState;
   heroStats: HeroSessionStats;
   heroTargets: HeroPreflopTargets;
@@ -33,10 +36,11 @@ interface SessionReviewPanelProps {
   onOpenAIReview: (hand: ReviewedHand) => void;
 }
 
-type ReviewFilter = 'all' | 'leaks' | 'big-pots' | 'saved';
+type ReviewFilter = 'all' | 'leaks' | 'big-pots' | 'ai' | 'saved';
 
 export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
   reviewState,
+  savedLLMReviews,
   gameState,
   heroStats,
   heroTargets,
@@ -44,7 +48,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
   onOpenAIReview,
 }) => {
   const [filter, setFilter] = useState<ReviewFilter>('all');
-  const [expandedHand, setExpandedHand] = useState<number | null>(null);
+  const [expandedHandKey, setExpandedHandKey] = useState<string | null>(null);
 
   const {
     totalDecisionsEvaluated,
@@ -78,36 +82,57 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
       ? pending.bookmarked
       : notableHands.some(h => h.handCount === bookmarkTargetHand && h.isBookmarked));
 
-  const leaksHandsCount = notableHands.filter(h => h.flags.length > 0).length;
-  const bigPotsCount = notableHands.filter(h => h.isBigPot).length;
-  const savedCount = notableHands.filter(h => h.isBookmarked).length;
+  // Merge current-session notable hands with any saved AI-reviewed hands (deduped by reviewKey)
+  const mergedHands: { key: string; hand: ReviewedHand; savedAI?: SavedLLMReview }[] = [];
+  const seenKeys = new Set<string>();
 
-  const filteredHands = notableHands.filter(h => {
-    if (filter === 'leaks') return h.flags.length > 0;
-    if (filter === 'big-pots') return h.isBigPot;
-    if (filter === 'saved') return h.isBookmarked;
+  for (const h of notableHands) {
+    const key = getHandReviewKey(h);
+    seenKeys.add(key);
+    mergedHands.push({ key, hand: h, savedAI: savedLLMReviews[key] });
+  }
+
+  const extraSavedAI = Object.values(savedLLMReviews)
+    .filter(rec => !seenKeys.has(rec.reviewKey))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  for (const rec of extraSavedAI) {
+    mergedHands.push({ key: rec.reviewKey, hand: rec.hand, savedAI: rec });
+  }
+
+  const leaksHandsCount = mergedHands.filter(x => x.hand.flags.length > 0).length;
+  const bigPotsCount = mergedHands.filter(x => x.hand.isBigPot).length;
+  const aiReviewedCount = mergedHands.filter(x => Boolean(x.savedAI)).length;
+  const savedCount = mergedHands.filter(x => x.hand.isBookmarked).length;
+
+  const filteredHands = mergedHands.filter(x => {
+    if (filter === 'leaks') return x.hand.flags.length > 0;
+    if (filter === 'big-pots') return x.hand.isBigPot;
+    if (filter === 'ai') return Boolean(x.savedAI);
+    if (filter === 'saved') return x.hand.isBookmarked;
     return true;
   });
 
-  const renderHandCard = (hand: ReviewedHand) => {
-    const isExpanded = expandedHand === hand.handCount;
+  const renderHandCard = (entry: { key: string; hand: ReviewedHand; savedAI?: SavedLLMReview }) => {
+    const { key, hand, savedAI } = entry;
+    const isExpanded = expandedHandKey === key;
     const hasMajor = hand.flags.some(f => f.severity === 'major');
     const netClass = hand.heroNet > 0 ? 'plus' : hand.heroNet < 0 ? 'minus' : '';
 
     return (
       <div
-        key={hand.handCount}
+        key={key}
         className={`review-hand-card ${hasMajor ? 'has-major-leak' : ''}`}
       >
         <div
           className="review-hand-header"
-          onClick={() => setExpandedHand(isExpanded ? null : hand.handCount)}
+          onClick={() => setExpandedHandKey(isExpanded ? null : key)}
           role="button"
           tabIndex={0}
           onKeyDown={e => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setExpandedHand(isExpanded ? null : hand.handCount);
+              setExpandedHandKey(isExpanded ? null : key);
             }
           }}
         >
@@ -165,6 +190,11 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
             {hand.isBigPot && (
               <span className="review-flag-pill flag-bigpot">Big Pot</span>
             )}
+            {savedAI && (
+              <span className="review-flag-pill flag-ai">
+                AI ({savedAI.completedTurns.length} turn{savedAI.completedTurns.length === 1 ? '' : 's'})
+              </span>
+            )}
             {hand.isBookmarked && (
               <span className="review-flag-pill flag-saved">Saved</span>
             )}
@@ -207,7 +237,9 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
               >
                 <Sparkles size={13} />
                 <span>
-                  Open Multi-Turn AI Coach ({hand.decisionSnapshots.length} decision{hand.decisionSnapshots.length === 1 ? '' : 's'})
+                  {savedAI
+                    ? `View / Resume AI Coach (${savedAI.completedTurns.length} saved turn${savedAI.completedTurns.length === 1 ? '' : 's'})`
+                    : `Open Multi-Turn AI Coach (${hand.decisionSnapshots.length} decision${hand.decisionSnapshots.length === 1 ? '' : 's'})`}
                 </span>
               </button>
             )}
@@ -329,13 +361,20 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
           </div>
 
           {/* Filter Pills */}
-          <div className="review-filter-bar">
+          <div className="review-filter-bar review-filter-bar-5">
             <button
               type="button"
               className={`review-filter-btn ${filter === 'all' ? 'active' : ''}`}
               onClick={() => setFilter('all')}
             >
-              All ({notableHands.length})
+              All ({mergedHands.length})
+            </button>
+            <button
+              type="button"
+              className={`review-filter-btn ${filter === 'ai' ? 'active' : ''}`}
+              onClick={() => setFilter('ai')}
+            >
+              AI ({aiReviewedCount})
             </button>
             <button
               type="button"
@@ -349,7 +388,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
               className={`review-filter-btn ${filter === 'big-pots' ? 'active' : ''}`}
               onClick={() => setFilter('big-pots')}
             >
-              Big Pots ({bigPotsCount})
+              Big ({bigPotsCount})
             </button>
             <button
               type="button"

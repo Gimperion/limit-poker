@@ -13,6 +13,7 @@ interface PokerTableProps {
   onStartHand: () => void;
   onFastForward: () => void;
   onOpenAIReview?: () => void;
+  hasSavedAIReview?: boolean;
   opponentRanges: Record<number, OpponentRangeEstimate>;
   debugMode?: boolean;
 }
@@ -115,6 +116,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   onStartHand,
   onFastForward,
   onOpenAIReview,
+  hasSavedAIReview = false,
   opponentRanges,
   debugMode = false,
 }) => {
@@ -492,9 +494,11 @@ export const PokerTable: React.FC<PokerTableProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                   <Sparkles size={15} />
-                  <span>AI Hand Review</span>
+                  <span>{hasSavedAIReview ? 'View AI Review' : 'AI Hand Review'}</span>
                 </span>
-                <span className="btn-subtext">Multi-turn +EV coach</span>
+                <span className="btn-subtext">
+                  {hasSavedAIReview ? 'Resume saved analysis' : 'Multi-turn +EV coach'}
+                </span>
               </button>
             )}
           </div>

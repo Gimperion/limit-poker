@@ -6,24 +6,34 @@ import {
   ChevronDown,
   ChevronRight,
   KeyRound,
+  Layers,
   Loader2,
   MessageSquare,
   RotateCcw,
   Send,
   Settings2,
   Sparkles,
+  Target,
+  Users,
   X,
 } from 'lucide-react';
 import type { Suit } from '../poker/deck';
 import type { HeroDecisionSnapshot, ReviewedHand } from '../poker/handReview';
-import type { LLMChatMessage, OpenRouterStatus } from '../poker/llmReview';
+import type {
+  CompletedReviewTurn,
+  LLMChatMessage,
+  OpenRouterStatus,
+  SavedLLMReview,
+} from '../poker/llmReview';
 import {
   OPENROUTER_MODEL_PRESETS,
   buildDecisionTurnPrompt,
   buildFinalWrapUpPrompt,
   buildHandReviewSystemPrompt,
+  createSavedLLMReview,
   fetchOpenRouterStatus,
   formatHeroActionLabel,
+  getHandReviewKey,
   loadSavedOpenRouterModel,
   saveOpenRouterModel,
   sendOpenRouterChat,
@@ -32,22 +42,12 @@ import { InlineCardPill, SuitIcon } from './PlayingCard';
 
 interface LLMHandReviewModalProps {
   hand: ReviewedHand;
+  savedReview?: SavedLLMReview;
+  onSaveReview: (review: SavedLLMReview) => void;
+  onDeleteReview: (reviewKey: string) => void;
   sessionApiKey: string;
   onChangeSessionApiKey: (key: string) => void;
   onClose: () => void;
-}
-
-interface CompletedReviewTurn {
-  id: string;
-  title: string;
-  subtitle: string;
-  userPrompt: string;
-  assistantReply: string;
-  snapshot?: HeroDecisionSnapshot;
-  isWrapUp?: boolean;
-  isFollowUp?: boolean;
-  modelUsed?: string;
-  totalTokens?: number;
 }
 
 const SUIT_CHAR_MAP: Record<string, Suit> = {
@@ -165,30 +165,51 @@ function renderSafeMarkdown(markdown: string): React.ReactNode {
 
 export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
   hand,
+  savedReview,
+  onSaveReview,
+  onDeleteReview,
   sessionApiKey,
   onChangeSessionApiKey,
   onClose,
 }) => {
   const [status, setStatus] = useState<OpenRouterStatus | null>(null);
-  const [model, setModel] = useState<string>(() => loadSavedOpenRouterModel());
-  const [blindMode, setBlindMode] = useState<boolean>(false);
+  const [model, setModel] = useState<string>(() => savedReview?.model || loadSavedOpenRouterModel());
+  const [blindMode, setBlindMode] = useState<boolean>(() => savedReview?.blindMode ?? false);
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [showSystemPrompt, setShowSystemPrompt] = useState<boolean>(false);
+  const [showVillainRanges, setShowVillainRanges] = useState<boolean>(true);
   const [expandedPromptIds, setExpandedPromptIds] = useState<Record<string, boolean>>({});
 
-  const [completedTurns, setCompletedTurns] = useState<CompletedReviewTurn[]>([]);
-  const [nextDecisionIdx, setNextDecisionIdx] = useState<number>(0);
-  const [wrapUpCompleted, setWrapUpCompleted] = useState<boolean>(false);
+  const [completedTurns, setCompletedTurns] = useState<CompletedReviewTurn[]>(
+    () => savedReview?.completedTurns ?? []
+  );
+  const [nextDecisionIdx, setNextDecisionIdx] = useState<number>(
+    () => savedReview?.nextDecisionIdx ?? 0
+  );
+  const [wrapUpCompleted, setWrapUpCompleted] = useState<boolean>(
+    () => savedReview?.wrapUpCompleted ?? false
+  );
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [followUpText, setFollowUpText] = useState<string>('');
+  const [focusedTurnIndex, setFocusedTurnIndex] = useState<number | null>(null);
 
   const feedEndRef = useRef<HTMLDivElement>(null);
+  const turnCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
+  const reviewKey = useMemo(() => getHandReviewKey(hand), [hand]);
   const systemPrompt = useMemo(() => buildHandReviewSystemPrompt(hand), [hand]);
   const snapshots = hand.decisionSnapshots;
   const totalDecisions = snapshots.length;
   const hasKeyAvailable = Boolean(status?.serverKeyConfigured || sessionApiKey.trim());
+
+  const analyzedTurnSet = useMemo(() => {
+    const s = new Set<number>();
+    for (const t of completedTurns) {
+      if (t.snapshot) s.add(t.snapshot.turnIndex);
+    }
+    return s;
+  }, [completedTurns]);
 
   // Fetch server-side OpenRouter status once on mount
   useEffect(() => {
@@ -228,12 +249,33 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
     }
   };
 
+  const persistProgress = (
+    nextTurns: CompletedReviewTurn[],
+    nextIdx: number,
+    nextWrapUp: boolean
+  ) => {
+    onSaveReview(
+      createSavedLLMReview({
+        reviewKey,
+        handCount: hand.handCount,
+        hand,
+        model,
+        blindMode,
+        completedTurns: nextTurns,
+        nextDecisionIdx: nextIdx,
+        wrapUpCompleted: nextWrapUp,
+      })
+    );
+  };
+
   const handleRestart = () => {
     setCompletedTurns([]);
     setNextDecisionIdx(0);
     setWrapUpCompleted(false);
+    setFocusedTurnIndex(null);
     setErrorMsg(null);
     setFollowUpText('');
+    onDeleteReview(reviewKey);
   };
 
   const buildConversationMessages = (nextUserPrompt: string): LLMChatMessage[] => {
@@ -246,46 +288,57 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
     return msgs;
   };
 
-  const handleNextTurn = async () => {
-    if (isLoading) return;
-    setErrorMsg(null);
+  const scrollToTurnCard = (turnId: string) => {
+    const el = turnCardRefs.current[turnId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
-    if (!hasKeyAvailable) {
-      setShowSettings(true);
-      setErrorMsg('Configure OPENROUTER_API_KEY in .env.local or enter a session API key below.');
+  /**
+   * Analyzes a specific Hero decision index (0-based), supporting both sequential
+   * progression and fast-forwarding directly to any later street/decision.
+   */
+  const handleAnalyzeDecision = async (targetIdx: number) => {
+    if (isLoading || targetIdx < 0 || targetIdx >= totalDecisions) return;
+    const targetSnap = snapshots[targetIdx];
+
+    // If this turn was already analyzed, just scroll to its response card & show its stats on the left
+    if (analyzedTurnSet.has(targetSnap.turnIndex)) {
+      setFocusedTurnIndex(targetSnap.turnIndex);
+      scrollToTurnCard(`turn-${targetSnap.turnIndex}`);
       return;
     }
 
-    // Determine whether we are analyzing the next Hero decision or running the Final Wrap-Up
-    const isDecisionTurn = nextDecisionIdx < totalDecisions;
-    const isWrapUpTurn = !isDecisionTurn && !wrapUpCompleted;
-    if (!isDecisionTurn && !isWrapUpTurn) return;
-
-    let userPrompt: string;
-    let turnTitle: string;
-    let turnSubtitle: string;
-    let snapshot: HeroDecisionSnapshot | undefined;
-
-    if (isDecisionTurn) {
-      snapshot = snapshots[nextDecisionIdx];
-      const prevSnapshot = nextDecisionIdx > 0 ? snapshots[nextDecisionIdx - 1] : undefined;
-      userPrompt = buildDecisionTurnPrompt({
-        hand,
-        snapshot,
-        blindMode,
-        prevSnapshot,
-      });
-      turnTitle = `Turn ${snapshot.turnIndex} · ${snapshot.street.toUpperCase()}`;
-      turnSubtitle = blindMode
-        ? 'Blind spot analysis (action hidden)'
-        : `Hero chose: ${formatHeroActionLabel(snapshot)}`;
-    } else {
-      userPrompt = buildFinalWrapUpPrompt(hand, blindMode);
-      turnTitle = 'Final Wrap-Up · Outcome & Takeaways';
-      turnSubtitle = hand.reachedShowdown
-        ? `Showdown · Pot $${hand.finalPot.toFixed(0)}`
-        : `Hand Result · Pot $${hand.finalPot.toFixed(0)}`;
+    setErrorMsg(null);
+    if (!hasKeyAvailable) {
+      setShowSettings(true);
+      setErrorMsg('Configure OPENROUTER_API_KEY in .env.local or enter a session API key in the OpenRouter panel on the left.');
+      return;
     }
+
+    const isRetrospective = targetIdx < nextDecisionIdx;
+    const skippedSnapshots =
+      !isRetrospective && targetIdx > nextDecisionIdx
+        ? snapshots.slice(nextDecisionIdx, targetIdx)
+        : [];
+    const prevSnapshot = targetIdx > 0 ? snapshots[targetIdx - 1] : undefined;
+
+    const userPrompt = buildDecisionTurnPrompt({
+      hand,
+      snapshot: targetSnap,
+      blindMode,
+      prevSnapshot,
+      skippedSnapshots,
+      isRetrospective,
+    });
+
+    const turnTitle = `Turn ${targetSnap.turnIndex} · ${targetSnap.street.toUpperCase()}`;
+    const turnSubtitle = blindMode
+      ? 'Blind spot analysis (action hidden)'
+      : skippedSnapshots.length > 0
+        ? `Jumped ahead · Hero chose: ${formatHeroActionLabel(targetSnap)}`
+        : `Hero chose: ${formatHeroActionLabel(targetSnap)}`;
 
     setIsLoading(true);
     try {
@@ -296,27 +349,91 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
       });
 
       const newTurn: CompletedReviewTurn = {
-        id: isDecisionTurn ? `turn-${snapshot!.turnIndex}` : 'wrap-up',
+        id: `turn-${targetSnap.turnIndex}`,
         title: turnTitle,
         subtitle: turnSubtitle,
         userPrompt,
         assistantReply: res.content,
-        snapshot,
-        isWrapUp: isWrapUpTurn,
+        snapshot: targetSnap,
         modelUsed: res.model,
         totalTokens: res.usage?.total_tokens,
       };
 
-      setCompletedTurns(prev => [...prev, newTurn]);
-      if (isDecisionTurn) {
-        setNextDecisionIdx(idx => idx + 1);
-      } else {
-        setWrapUpCompleted(true);
-      }
+      const nextTurns = [...completedTurns, newTurn];
+      const updatedIdx = Math.max(nextDecisionIdx, targetIdx + 1);
+
+      setCompletedTurns(nextTurns);
+      setNextDecisionIdx(updatedIdx);
+      setFocusedTurnIndex(targetSnap.turnIndex);
+      persistProgress(nextTurns, updatedIdx, wrapUpCompleted);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to reach OpenRouter.');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  /**
+   * Runs the Final Wrap-Up turn (also works if the user jumps straight to Wrap-Up).
+   */
+  const handleAnalyzeWrapUp = async () => {
+    if (isLoading) return;
+    if (wrapUpCompleted) {
+      setFocusedTurnIndex(null);
+      scrollToTurnCard('wrap-up');
+      return;
+    }
+
+    setErrorMsg(null);
+    if (!hasKeyAvailable) {
+      setShowSettings(true);
+      setErrorMsg('Configure OPENROUTER_API_KEY in .env.local or enter a session API key in the OpenRouter panel on the left.');
+      return;
+    }
+
+    const skippedSnapshots =
+      nextDecisionIdx < totalDecisions ? snapshots.slice(nextDecisionIdx) : [];
+    const userPrompt = buildFinalWrapUpPrompt(hand, blindMode, skippedSnapshots);
+
+    setIsLoading(true);
+    try {
+      const res = await sendOpenRouterChat({
+        messages: buildConversationMessages(userPrompt),
+        model,
+        sessionApiKey,
+      });
+
+      const newTurn: CompletedReviewTurn = {
+        id: 'wrap-up',
+        title: 'Final Wrap-Up · Outcome & Takeaways',
+        subtitle: hand.reachedShowdown
+          ? `Showdown · Pot $${hand.finalPot.toFixed(0)}`
+          : `Hand Result · Pot $${hand.finalPot.toFixed(0)}`,
+        userPrompt,
+        assistantReply: res.content,
+        isWrapUp: true,
+        modelUsed: res.model,
+        totalTokens: res.usage?.total_tokens,
+      };
+
+      const nextTurns = [...completedTurns, newTurn];
+      setCompletedTurns(nextTurns);
+      setNextDecisionIdx(totalDecisions);
+      setWrapUpCompleted(true);
+      setFocusedTurnIndex(null);
+      persistProgress(nextTurns, totalDecisions, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to reach OpenRouter.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleNextTurn = async () => {
+    if (nextDecisionIdx < totalDecisions) {
+      await handleAnalyzeDecision(nextDecisionIdx);
+    } else if (!wrapUpCompleted) {
+      await handleAnalyzeWrapUp();
     }
   };
 
@@ -334,7 +451,7 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         sessionApiKey,
       });
       const newTurn: CompletedReviewTurn = {
-        id: `followup-${Date.now()}`,
+        id: `followup-${completedTurns.length + 1}`,
         title: 'Follow-Up Question',
         subtitle: question,
         userPrompt: question,
@@ -343,8 +460,10 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         modelUsed: res.model,
         totalTokens: res.usage?.total_tokens,
       };
-      setCompletedTurns(prev => [...prev, newTurn]);
+      const nextTurns = [...completedTurns, newTurn];
+      setCompletedTurns(nextTurns);
       setFollowUpText('');
+      persistProgress(nextTurns, nextDecisionIdx, wrapUpCompleted);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to reach OpenRouter.');
     } finally {
@@ -352,15 +471,18 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
     }
   };
 
-  // Progressive context card: displays state up to the latest analyzed turn (or Turn 1 preview before starting)
+  // Progressive context card: respects clicked/focused turn pill, else latest analyzed turn (or Turn 1 preview)
   const activeContextSnapshot: HeroDecisionSnapshot | undefined =
-    completedTurns.length > 0
-      ? [...completedTurns].reverse().find(t => t.snapshot)?.snapshot
-      : snapshots[0];
+    focusedTurnIndex !== null
+      ? snapshots.find(s => s.turnIndex === focusedTurnIndex)
+      : completedTurns.length > 0
+        ? [...completedTurns].reverse().find(t => t.snapshot)?.snapshot
+        : snapshots[0];
 
-  const visibleBoard = wrapUpCompleted
-    ? hand.finalBoard
-    : activeContextSnapshot?.communityCards ?? [];
+  const visibleBoard =
+    wrapUpCompleted && focusedTurnIndex === null
+      ? hand.finalBoard
+      : activeContextSnapshot?.communityCards ?? [];
 
   const nextActionLabel =
     nextDecisionIdx < totalDecisions
@@ -373,36 +495,36 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
 
   const netStr = `${hand.heroNet > 0 ? '+' : hand.heroNet < 0 ? '-' : ''}$${Math.abs(hand.heroNet).toFixed(hand.heroNet % 1 === 0 ? 0 : 2)}`;
 
+  const heroImg = hand.heroImageBeforeHand;
+
   return (
-    <div className="llm-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={`AI Hand Review for Hand #${hand.handCount}`}>
+    <div
+      className="llm-modal-backdrop"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`AI Hand Review for Hand #${hand.handCount}`}
+    >
       <div className="llm-modal-shell" onClick={e => e.stopPropagation()}>
-        {/* Header */}
+        {/* Compact Top Header */}
         <div className="llm-modal-header">
           <div className="llm-header-left">
             <Sparkles size={18} style={{ color: 'var(--accent-cyan)', flexShrink: 0 }} />
-            <div className="llm-header-title-group">
-              <span className="llm-header-title">AI Hand Coach · Hand #{hand.handCount}</span>
-              <div className="llm-header-meta">
-                <span className="pos-badge-inline">{hand.heroPosition}</span>
-                <span className="review-cards-inline">
-                  {hand.heroCards.map((c, i) => (
-                    <InlineCardPill key={i} card={c} />
-                  ))}
-                </span>
-                <span className={`review-net-val ${hand.heroNet > 0 ? 'plus' : hand.heroNet < 0 ? 'minus' : ''}`}>
-                  {netStr}
-                </span>
-                {hand.heroImageBeforeHand.handsBeforeHand > 0 && (
-                  <span className="muted-small" title="Hero's session table image entering this hand">
-                    · Image ({hand.heroImageBeforeHand.handsBeforeHand}h): ~
-                    {Math.round(hand.heroImageBeforeHand.vpipPct ?? 0)}% VPIP
-                    {hand.heroImageBeforeHand.aggressionFactor !== null
-                      ? ` / ${hand.heroImageBeforeHand.aggressionFactor.toFixed(1)} AF`
-                      : ''}
-                  </span>
-                )}
-              </div>
-            </div>
+            <span className="llm-header-title">AI Hand Coach · Hand #{hand.handCount}</span>
+            <span className="pos-badge-inline">{hand.heroPosition}</span>
+            <span className="review-cards-inline">
+              {hand.heroCards.map((c, i) => (
+                <InlineCardPill key={i} card={c} />
+              ))}
+            </span>
+            <span className={`review-net-val ${hand.heroNet > 0 ? 'plus' : hand.heroNet < 0 ? 'minus' : ''}`}>
+              {netStr}
+            </span>
+            {completedTurns.length > 0 && (
+              <span className="llm-saved-badge" title="Archived permanently to data/llm-reviews/ — close and resume anytime from the Review tab">
+                Archived
+              </span>
+            )}
           </div>
 
           <div className="llm-header-actions">
@@ -421,7 +543,7 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                 className="llm-icon-btn"
                 onClick={handleRestart}
                 disabled={isLoading}
-                title="Restart review from Turn 1"
+                title="Clear saved turns and restart review from Turn 1"
               >
                 <RotateCcw size={14} />
                 <span>Restart</span>
@@ -433,69 +555,109 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
           </div>
         </div>
 
-        {/* Turn Progress Stepper */}
-        <div className="llm-stepper-bar">
-          {snapshots.map((snap, idx) => {
-            const isDone = idx < nextDecisionIdx;
-            const isCurrent = idx === nextDecisionIdx;
-            return (
-              <div
-                key={snap.turnIndex}
-                className={`llm-step-pill ${isDone ? 'done' : isCurrent ? 'current' : 'upcoming'}`}
-              >
-                {isDone && <CheckCircle2 size={12} />}
-                <span>
-                  {snap.turnIndex}. {snap.street.charAt(0).toUpperCase() + snap.street.slice(1)}
-                </span>
+        {/* Split-Screen Body: Left = Stats/Ranges/Settings, Right = Full-Height LLM Response Feed */}
+        <div className="llm-split-body">
+          {/* ======================== LEFT PANE: STATS & CONTEXT ======================== */}
+          <aside className="llm-left-pane">
+            {/* Interactive Turn Stepper — click any decision to jump directly to it */}
+            <div className="llm-left-card">
+              <div className="llm-left-card-title">
+                <span>Hand Progress</span>
+                <span className="muted-small">Click any step to jump</span>
               </div>
-            );
-          })}
-          <div
-            className={`llm-step-pill ${
-              wrapUpCompleted ? 'done' : nextDecisionIdx >= totalDecisions ? 'current' : 'upcoming'
-            }`}
-          >
-            {wrapUpCompleted && <CheckCircle2 size={12} />}
-            <span>Wrap-Up</span>
-          </div>
-        </div>
-
-        {/* Collapsible OpenRouter Config Drawer */}
-        {showSettings && (
-          <div className="llm-settings-drawer">
-            <div className="llm-settings-grid">
-              <div className="llm-field">
-                <label className="llm-field-label">
-                  <KeyRound size={12} />
-                  <span>OpenRouter API Key</span>
-                </label>
-                {status?.serverKeyConfigured ? (
-                  <div className="llm-env-connected">
-                    <CheckCircle2 size={14} />
-                    <span>Connected securely via server-side OPENROUTER_API_KEY (.env.local)</span>
-                  </div>
-                ) : (
-                  <>
-                    <input
-                      type="password"
-                      className="llm-input"
-                      placeholder="sk-or-v1-... (held in memory only, never saved to disk)"
-                      value={sessionApiKey}
-                      onChange={e => onChangeSessionApiKey(e.target.value)}
-                      autoComplete="off"
-                    />
-                    <span className="llm-field-hint">
-                      Tip: Set <code>OPENROUTER_API_KEY</code> in <code>.env.local</code> so your key stays strictly server-side.
-                    </span>
-                  </>
-                )}
+              <div className="llm-stepper-wrap">
+                {snapshots.map((snap, idx) => {
+                  const isAnalyzed = analyzedTurnSet.has(snap.turnIndex);
+                  const isSkipped = !isAnalyzed && idx < nextDecisionIdx;
+                  const isCurrent = !isAnalyzed && idx === nextDecisionIdx;
+                  const isFocused = focusedTurnIndex === snap.turnIndex;
+                  const streetLabel = snap.street.charAt(0).toUpperCase() + snap.street.slice(1);
+                  const stateClass = isAnalyzed
+                    ? 'done'
+                    : isSkipped
+                      ? 'skipped'
+                      : isCurrent
+                        ? 'current'
+                        : 'upcoming';
+                  return (
+                    <button
+                      key={snap.turnIndex}
+                      type="button"
+                      disabled={isLoading}
+                      className={`llm-step-pill ${stateClass} ${isFocused ? 'is-focused' : ''}`}
+                      onClick={() => handleAnalyzeDecision(idx)}
+                      title={
+                        isAnalyzed
+                          ? `Jump to Turn ${snap.turnIndex} (${streetLabel}) analysis`
+                          : isSkipped
+                            ? `Analyze skipped Turn ${snap.turnIndex} (${streetLabel})`
+                            : `Fast-forward and analyze Turn ${snap.turnIndex} (${streetLabel})`
+                      }
+                    >
+                      {isAnalyzed && <CheckCircle2 size={11} />}
+                      <span>
+                        {snap.turnIndex}. {streetLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={isLoading || totalDecisions === 0}
+                  className={`llm-step-pill ${
+                    wrapUpCompleted ? 'done' : nextDecisionIdx >= totalDecisions ? 'current' : 'upcoming'
+                  }`}
+                  onClick={handleAnalyzeWrapUp}
+                  title={
+                    wrapUpCompleted
+                      ? 'Scroll to Final Wrap-Up'
+                      : 'Jump straight to Final Wrap-Up (full hand summary & showdown)'
+                  }
+                >
+                  {wrapUpCompleted && <CheckCircle2 size={11} />}
+                  <span>Wrap-Up</span>
+                </button>
               </div>
+            </div>
 
-              <div className="llm-field">
-                <label className="llm-field-label">
-                  <span>OpenRouter Model</span>
-                </label>
-                <div className="llm-model-row">
+            {/* Collapsible OpenRouter Settings */}
+            {showSettings && (
+              <div className="llm-left-card llm-settings-card">
+                <div className="llm-left-card-title">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                    <KeyRound size={12} style={{ color: 'var(--accent-cyan)' }} />
+                    OpenRouter Settings
+                  </span>
+                  <button type="button" className="llm-text-btn" onClick={() => setShowSettings(false)}>
+                    Hide
+                  </button>
+                </div>
+
+                <div className="llm-field">
+                  {status?.serverKeyConfigured ? (
+                    <div className="llm-env-connected">
+                      <CheckCircle2 size={13} />
+                      <span>Connected via server-side .env.local</span>
+                    </div>
+                  ) : (
+                    <>
+                      <input
+                        type="password"
+                        className="llm-input"
+                        placeholder="sk-or-v1-... (session memory only)"
+                        value={sessionApiKey}
+                        onChange={e => onChangeSessionApiKey(e.target.value)}
+                        autoComplete="off"
+                      />
+                      <span className="llm-field-hint">
+                        Or set <code>OPENROUTER_API_KEY</code> in <code>.env.local</code>.
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="llm-field">
+                  <label className="llm-field-label">Model</label>
                   <select
                     className="llm-select"
                     value={OPENROUTER_MODEL_PRESETS.some(p => p.id === model) ? model : '__custom__'}
@@ -508,7 +670,7 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                         {p.label}
                       </option>
                     ))}
-                    <option value="__custom__">Custom OpenRouter Slug...</option>
+                    <option value="__custom__">Custom Slug...</option>
                   </select>
                   <input
                     type="text"
@@ -519,228 +681,386 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                     aria-label="Custom OpenRouter model slug"
                   />
                 </div>
-              </div>
-            </div>
 
-            <div className="llm-settings-footer">
-              <label className="llm-checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={blindMode}
-                  disabled={completedTurns.length > 0}
-                  onChange={e => setBlindMode(e.target.checked)}
-                />
-                <span>
-                  Blind Mode — hide Hero&apos;s actual action until the next turn (test the coach before revealing your play)
-                </span>
-              </label>
+                <label className="llm-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={blindMode}
+                    disabled={completedTurns.length > 0}
+                    onChange={e => setBlindMode(e.target.checked)}
+                  />
+                  <span>Blind Mode (hide my action until next turn)</span>
+                </label>
 
-              <button
-                type="button"
-                className="llm-text-btn"
-                onClick={() => setShowSystemPrompt(s => !s)}
-              >
-                {showSystemPrompt ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                <span>{showSystemPrompt ? 'Hide' : 'Inspect'} System Prompt</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="llm-text-btn"
+                  style={{ alignSelf: 'flex-start' }}
+                  onClick={() => setShowSystemPrompt(s => !s)}
+                >
+                  {showSystemPrompt ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>{showSystemPrompt ? 'Hide' : 'Inspect'} System Prompt</span>
+                </button>
 
-            {showSystemPrompt && (
-              <pre className="llm-prompt-pre">{systemPrompt}</pre>
-            )}
-          </div>
-        )}
-
-        {/* Progressive Table & Opponent Ranges Context Banner */}
-        {activeContextSnapshot && (
-          <div className="llm-context-strip">
-            <div className="llm-context-top">
-              <div className="llm-context-item">
-                <span className="metric-eyebrow">Current Stage</span>
-                <strong style={{ color: 'var(--accent-cyan)' }}>
-                  {wrapUpCompleted
-                    ? 'Final Showdown / Outcome'
-                    : `Turn ${activeContextSnapshot.turnIndex} · ${activeContextSnapshot.street.toUpperCase()}`}
-                </strong>
-              </div>
-              <div className="llm-context-item">
-                <span className="metric-eyebrow">Board</span>
-                {visibleBoard.length > 0 ? (
-                  <span className="review-cards-inline">
-                    {visibleBoard.map((c, idx) => (
-                      <InlineCardPill key={idx} card={c} />
-                    ))}
-                  </span>
-                ) : (
-                  <span className="muted-small">Preflop (no board yet)</span>
+                {showSystemPrompt && (
+                  <pre className="llm-prompt-pre">{systemPrompt}</pre>
                 )}
               </div>
-              <div className="llm-context-item">
-                <span className="metric-eyebrow">Pot / Facing</span>
-                <span className="mono-small">
-                  ${activeContextSnapshot.potBefore.toFixed(0)} ({(activeContextSnapshot.potBefore / activeContextSnapshot.betUnit).toFixed(1)} {activeContextSnapshot.betUnitLabel})
-                  {' · '}
-                  {activeContextSnapshot.toCall === 0 ? 'Checked to Hero' : `To call $${activeContextSnapshot.toCall}`}
-                </span>
-              </div>
-            </div>
-
-            {/* Opponent Estimated Ranges shown once flop is reached (or acted preflop) */}
-            {activeContextSnapshot.street !== 'preflop' && activeContextSnapshot.activeOpponents.length > 0 && (
-              <div className="llm-ranges-row">
-                <span className="metric-eyebrow" style={{ marginRight: '6px' }}>
-                  Opponent Ranges Fed to LLM:
-                </span>
-                {activeContextSnapshot.activeOpponents.map(opp => (
-                  <span
-                    key={opp.seatIndex}
-                    className="llm-opp-range-chip"
-                    title={`${opp.preflopLine} — ${opp.shorthandSummary}`}
-                  >
-                    <strong>{opp.playerName}</strong> ({opp.position}): {opp.percentOfHands.toFixed(0)}% · {opp.shorthandSummary}
-                  </span>
-                ))}
-              </div>
             )}
-          </div>
-        )}
 
-        {/* Main Multi-Turn Conversation Feed */}
-        <div className="llm-feed">
-          {totalDecisions === 0 ? (
-            <div className="llm-empty-state">
-              <p>No manual Hero decisions were recorded for this hand (e.g., Auto-Play Hero was enabled).</p>
-            </div>
-          ) : completedTurns.length === 0 ? (
-            <div className="llm-empty-state">
-              <Sparkles size={26} style={{ color: 'var(--accent-cyan)', marginBottom: '6px' }} />
-              <h3>Ready for Multi-Turn +EV Limit Review</h3>
-              <p>
-                This hand has <strong>{totalDecisions} Hero decision{totalDecisions === 1 ? '' : 's'}</strong>.
-                Click <strong>{nextActionLabel}</strong> below to feed Turn 1 to OpenRouter without future-street spoilers.
-                Once the flop arrives, estimated opponent preflop ranges and range-weighted equity are included automatically.
-              </p>
-            </div>
-          ) : (
-            completedTurns.map(turn => {
-              const promptExpanded = Boolean(expandedPromptIds[turn.id]);
-              return (
-                <div
-                  key={turn.id}
-                  className={`llm-turn-card ${turn.isWrapUp ? 'is-wrapup' : ''} ${turn.isFollowUp ? 'is-followup' : ''}`}
-                >
-                  <div className="llm-turn-card-header">
-                    <div>
-                      <div className="llm-turn-title">{turn.title}</div>
-                      <div className="llm-turn-subtitle">{turn.subtitle}</div>
-                    </div>
-                    <div className="llm-turn-meta">
-                      {turn.totalTokens && (
-                        <span className="muted-small">{turn.totalTokens} tok</span>
-                      )}
-                      {!turn.isFollowUp && (
-                        <button
-                          type="button"
-                          className="llm-text-btn"
-                          onClick={() =>
-                            setExpandedPromptIds(prev => ({ ...prev, [turn.id]: !prev[turn.id] }))
-                          }
-                        >
-                          {promptExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                          <span>{promptExpanded ? 'Hide Prompt' : 'Prompt Sent'}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {promptExpanded && (
-                    <pre className="llm-prompt-pre">{turn.userPrompt}</pre>
+            {/* Current Stage, Board & Spot Math */}
+            {activeContextSnapshot && (
+              <div className="llm-left-card">
+                <div className="llm-left-card-title">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                    <Target size={13} style={{ color: 'var(--accent-gold)' }} />
+                    {wrapUpCompleted
+                      ? 'Final Outcome'
+                      : `Turn ${activeContextSnapshot.turnIndex} · ${activeContextSnapshot.street.toUpperCase()}`}
+                  </span>
+                  {!blindMode && !wrapUpCompleted && (
+                    <span className="pos-badge-inline">{formatHeroActionLabel(activeContextSnapshot)}</span>
                   )}
+                </div>
 
-                  <div className="llm-turn-body">
-                    {renderSafeMarkdown(turn.assistantReply)}
+                {/* Board */}
+                <div className="llm-stat-row">
+                  <span className="metric-eyebrow">Board</span>
+                  {visibleBoard.length > 0 ? (
+                    <span className="review-cards-inline">
+                      {visibleBoard.map((c, idx) => (
+                        <InlineCardPill key={idx} card={c} />
+                      ))}
+                    </span>
+                  ) : (
+                    <span className="muted-small">Preflop</span>
+                  )}
+                </div>
+
+                {/* Pot & Facing */}
+                <div className="llm-stat-grid-2">
+                  <div className="math-cell">
+                    <span className="metric-eyebrow">Pot</span>
+                    <span className="math-val">
+                      ${activeContextSnapshot.potBefore.toFixed(0)}{' '}
+                      <span className="muted-small">
+                        ({(activeContextSnapshot.potBefore / activeContextSnapshot.betUnit).toFixed(1)} {activeContextSnapshot.betUnitLabel})
+                      </span>
+                    </span>
+                  </div>
+                  <div className="math-cell">
+                    <span className="metric-eyebrow">Facing</span>
+                    <span className="math-val">
+                      {activeContextSnapshot.toCall === 0
+                        ? 'Check ($0)'
+                        : `$${activeContextSnapshot.toCall} (${activeContextSnapshot.raisesCount}/4)`}
+                    </span>
                   </div>
                 </div>
-              );
-            })
-          )}
 
-          {isLoading && (
-            <div className="llm-loading-card">
-              <Loader2 size={18} className="llm-spin" />
-              <span>Analyzing with {model}...</span>
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="llm-error-banner" role="alert">
-              {errorMsg}
-            </div>
-          )}
-
-          <div ref={feedEndRef} />
-        </div>
-
-        {/* Footer Action Bar: Next Turn CTA + Optional Follow-Up */}
-        <div className="llm-modal-footer">
-          {completedTurns.length > 0 && (
-            <form className="llm-followup-form" onSubmit={handleSendFollowUp}>
-              <MessageSquare size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-              <input
-                type="text"
-                className="llm-followup-input"
-                placeholder="Ask a follow-up question about this street or line..."
-                value={followUpText}
-                onChange={e => setFollowUpText(e.target.value)}
-                disabled={isLoading}
-              />
-              <button
-                type="submit"
-                className="llm-followup-btn"
-                disabled={isLoading || !followUpText.trim()}
-              >
-                <Send size={13} />
-                <span>Ask</span>
-              </button>
-            </form>
-          )}
-
-          <div className="llm-footer-main-row">
-            <span className="muted-small">
-              Model: <strong style={{ color: 'var(--text-secondary)' }}>{model}</strong>
-              {' · '}
-              {Math.min(nextDecisionIdx, totalDecisions)}/{totalDecisions} decisions analyzed
-            </span>
-
-            {totalDecisions > 0 && (!wrapUpCompleted || nextDecisionIdx < totalDecisions) ? (
-              <button
-                type="button"
-                className="btn btn-primary llm-next-btn"
-                onClick={handleNextTurn}
-                disabled={isLoading}
-              >
-                {isLoading ? (
-                  <>
-                    <Loader2 size={15} className="llm-spin" />
-                    <span>Thinking...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>{nextActionLabel}</span>
-                    <ArrowRight size={15} />
-                  </>
+                {/* Preflop or Postflop Math Snapshot */}
+                {activeContextSnapshot.preflopMath && (
+                  <div className="llm-math-subcard">
+                    <div className="llm-stat-row">
+                      <span className="muted-small">Spot Rank</span>
+                      <strong className="mono-small">
+                        Top {activeContextSnapshot.preflopMath.contextPercentile.toFixed(1)}%
+                      </strong>
+                    </div>
+                    <div className="llm-stat-row">
+                      <span className="muted-small">Targets</span>
+                      <span className="mono-small">
+                        Raise ≤{activeContextSnapshot.preflopMath.effectiveTargetPfr}% · Play ≤{activeContextSnapshot.preflopMath.effectiveTargetVpip}%
+                      </span>
+                    </div>
+                    {activeContextSnapshot.preflopMath.reasonTags.length > 0 && (
+                      <div className="tag-row" style={{ marginTop: '4px' }}>
+                        {activeContextSnapshot.preflopMath.reasonTags.map((t, i) => (
+                          <span key={i} className="reason-tag">{t}</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-call llm-next-btn"
-                onClick={onClose}
-              >
-                <span>Done Reviewing</span>
-              </button>
+
+                {activeContextSnapshot.postflopMath && (
+                  <div className="llm-math-subcard">
+                    <div className="llm-stat-row">
+                      <span className="muted-small">Range Equity</span>
+                      <strong style={{ color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)', fontSize: '0.88rem' }}>
+                        {activeContextSnapshot.postflopMath.equity.toFixed(1)}%
+                      </strong>
+                    </div>
+                    {activeContextSnapshot.toCall > 0 && (
+                      <div className="llm-stat-row">
+                        <span className="muted-small">Odds / Req Eq</span>
+                        <span className="mono-small">
+                          {activeContextSnapshot.postflopMath.potOddsRatio.toFixed(1)}:1 ({activeContextSnapshot.postflopMath.requiredEquity.toFixed(1)}%)
+                        </span>
+                      </div>
+                    )}
+                    {(activeContextSnapshot.postflopMath.cleanOuts > 0 || activeContextSnapshot.postflopMath.dirtyOuts > 0) &&
+                      activeContextSnapshot.street !== 'river' && (
+                        <div className="llm-stat-row">
+                          <span className="muted-small">Outs</span>
+                          <span className="mono-small">
+                            {activeContextSnapshot.postflopMath.cleanOuts} clean / {activeContextSnapshot.postflopMath.dirtyOuts} dirty ({activeContextSnapshot.postflopMath.nextCardHitPct.toFixed(0)}%)
+                          </span>
+                        </div>
+                      )}
+                    <div className="tag-row" style={{ marginTop: '5px' }}>
+                      <span className="hand-badge-primary">{activeContextSnapshot.postflopMath.madeLabel}</span>
+                      {activeContextSnapshot.postflopMath.drawLabels.map((d, i) => (
+                        <span key={i} className="draw-badge">{d}</span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
-          </div>
+
+            {/* Hero Table Image Entering Hand */}
+            <div className="llm-left-card">
+              <div className="llm-left-card-title">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <Layers size={13} style={{ color: 'var(--accent-cyan)' }} />
+                  Hero Image (Entering Hand)
+                </span>
+                <span className="muted-small">{heroImg.handsBeforeHand}h</span>
+              </div>
+              {heroImg.handsBeforeHand === 0 ? (
+                <div className="muted-small">First hand of session — neutral image.</div>
+              ) : (
+                <div className="llm-stat-grid-2">
+                  <div className="math-cell">
+                    <span className="metric-eyebrow">VPIP / PFR</span>
+                    <span className="math-val">
+                      ~{Math.round(heroImg.vpipPct ?? 0)}% / ~{Math.round(heroImg.pfrPct ?? 0)}%
+                    </span>
+                  </div>
+                  <div className="math-cell">
+                    <span className="metric-eyebrow">Postflop AF</span>
+                    <span className="math-val">
+                      {heroImg.aggressionFactor !== null ? heroImg.aggressionFactor.toFixed(2) : '—'}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Collapsible Villain Estimated Ranges Card */}
+            {activeContextSnapshot && activeContextSnapshot.activeOpponents.length > 0 && (
+              <div className="llm-left-card llm-collapsible-left">
+                <button
+                  type="button"
+                  className="llm-left-collapse-btn"
+                  onClick={() => setShowVillainRanges(v => !v)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <Users size={13} style={{ color: 'var(--accent-blue)' }} />
+                    <span>
+                      Villain Ranges ({activeContextSnapshot.activeOpponents.length})
+                    </span>
+                  </span>
+                  <span className="muted-small" style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                    {showVillainRanges ? 'Hide' : 'Show'}
+                    {showVillainRanges ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </span>
+                </button>
+
+                {showVillainRanges && (
+                  <div className="llm-villain-range-list">
+                    {activeContextSnapshot.activeOpponents.map(opp => (
+                      <div key={opp.seatIndex} className="llm-villain-range-item">
+                        <div className="llm-villain-range-head">
+                          <span>
+                            <strong>{opp.playerName}</strong>{' '}
+                            <span className="pos-badge-inline">{opp.position}</span>
+                          </span>
+                          <span className="mono-small">
+                            {opp.hasActedPreflop ? `~${opp.percentOfHands.toFixed(0)}%` : 'Unacted'}
+                          </span>
+                        </div>
+                        <div className="llm-villain-line">{opp.preflopLine}</div>
+                        {opp.hasActedPreflop && (
+                          <div className="llm-villain-shorthand">{opp.shorthandSummary}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Showdown Reveal Card (only shown after Wrap-Up) */}
+            {wrapUpCompleted && hand.showdownHands.length > 0 && (
+              <div className="llm-left-card">
+                <div className="llm-left-card-title">
+                  <span>Showdown Reveal</span>
+                  <span className="mono-small">Pot ${hand.finalPot.toFixed(0)}</span>
+                </div>
+                <div className="llm-villain-range-list">
+                  {hand.showdownHands.map(sh => (
+                    <div key={sh.seatIndex} className="llm-villain-range-item">
+                      <div className="llm-villain-range-head">
+                        <span>
+                          <strong>{sh.playerName}</strong> ({sh.position})
+                          {sh.isWinner ? ' ★' : ''}
+                        </span>
+                        <span className="review-cards-inline">
+                          {sh.holeCards.map((c, i) => (
+                            <InlineCardPill key={i} card={c} />
+                          ))}
+                        </span>
+                      </div>
+                      <div className="muted-small">{sh.handName}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </aside>
+
+          {/* ======================== RIGHT PANE: SPACIOUS LLM RESPONSE FEED ======================== */}
+          <section className="llm-right-pane">
+            <div className="llm-feed">
+              {totalDecisions === 0 ? (
+                <div className="llm-empty-state">
+                  <p>No manual Hero decisions were recorded for this hand (e.g., Auto-Play Hero was enabled).</p>
+                </div>
+              ) : completedTurns.length === 0 ? (
+                <div className="llm-empty-state">
+                  <Sparkles size={28} style={{ color: 'var(--accent-cyan)', marginBottom: '6px' }} />
+                  <h3>Ready for Multi-Turn +EV Limit Review</h3>
+                  <p>
+                    This hand has <strong>{totalDecisions} Hero decision{totalDecisions === 1 ? '' : 's'}</strong>.
+                    Click <strong>{nextActionLabel}</strong> below to feed Turn 1 to OpenRouter without future-street spoilers.
+                    Your generated turns are saved automatically so you can close and reopen this review anytime.
+                  </p>
+                </div>
+              ) : (
+                completedTurns.map(turn => {
+                  const promptExpanded = Boolean(expandedPromptIds[turn.id]);
+                  return (
+                    <div
+                      key={turn.id}
+                      ref={el => {
+                        turnCardRefs.current[turn.id] = el;
+                      }}
+                      className={`llm-turn-card ${turn.isWrapUp ? 'is-wrapup' : ''} ${turn.isFollowUp ? 'is-followup' : ''}`}
+                    >
+                      <div className="llm-turn-card-header">
+                        <div>
+                          <div className="llm-turn-title">{turn.title}</div>
+                          <div className="llm-turn-subtitle">{turn.subtitle}</div>
+                        </div>
+                        <div className="llm-turn-meta">
+                          {turn.totalTokens && (
+                            <span className="muted-small">{turn.totalTokens} tok</span>
+                          )}
+                          {!turn.isFollowUp && (
+                            <button
+                              type="button"
+                              className="llm-text-btn"
+                              onClick={() =>
+                                setExpandedPromptIds(prev => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                              }
+                            >
+                              {promptExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                              <span>{promptExpanded ? 'Hide Prompt' : 'Prompt Sent'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {promptExpanded && (
+                        <pre className="llm-prompt-pre">{turn.userPrompt}</pre>
+                      )}
+
+                      <div className="llm-turn-body">
+                        {renderSafeMarkdown(turn.assistantReply)}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+
+              {isLoading && (
+                <div className="llm-loading-card">
+                  <Loader2 size={18} className="llm-spin" />
+                  <span>Analyzing with {model}...</span>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="llm-error-banner" role="alert">
+                  {errorMsg}
+                </div>
+              )}
+
+              <div ref={feedEndRef} />
+            </div>
+
+            {/* Right-Pane Pinned Footer: Follow-Up + Next Turn Button */}
+            <div className="llm-modal-footer">
+              {completedTurns.length > 0 && (
+                <form className="llm-followup-form" onSubmit={handleSendFollowUp}>
+                  <MessageSquare size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                  <input
+                    type="text"
+                    className="llm-followup-input"
+                    placeholder="Ask a follow-up question about this street or line..."
+                    value={followUpText}
+                    onChange={e => setFollowUpText(e.target.value)}
+                    disabled={isLoading}
+                  />
+                  <button
+                    type="submit"
+                    className="llm-followup-btn"
+                    disabled={isLoading || !followUpText.trim()}
+                  >
+                    <Send size={13} />
+                    <span>Ask</span>
+                  </button>
+                </form>
+              )}
+
+              <div className="llm-footer-main-row">
+                <span className="muted-small">
+                  Model: <strong style={{ color: 'var(--text-secondary)' }}>{model}</strong>
+                </span>
+
+                {totalDecisions > 0 && (!wrapUpCompleted || nextDecisionIdx < totalDecisions) ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary llm-next-btn"
+                    onClick={handleNextTurn}
+                    disabled={isLoading}
+                  >
+                    {isLoading ? (
+                      <>
+                        <Loader2 size={15} className="llm-spin" />
+                        <span>Thinking...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{nextActionLabel}</span>
+                        <ArrowRight size={15} />
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-call llm-next-btn"
+                    onClick={onClose}
+                  >
+                    <span>Done Reviewing</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </div>

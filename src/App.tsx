@@ -37,6 +37,14 @@ import {
   toggleHandBookmark,
 } from './poker/handReview';
 import type { ReviewedHand, SessionReviewState } from './poker/handReview';
+import type { SavedLLMReview } from './poker/llmReview';
+import {
+  getHandReviewKey,
+  loadSavedLLMReviews,
+  saveSavedLLMReviews,
+  persistLLMReviewToDisk,
+  fetchSavedLLMReviewsFromDisk,
+} from './poker/llmReview';
 import { estimateAllOpponentRanges } from './poker/rangeEstimator';
 
 interface SimState {
@@ -73,8 +81,49 @@ export const App: React.FC = () => {
   const [debugMode, setDebugMode] = useState<boolean>(false);
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
   const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
+  const [savedLLMReviews, setSavedLLMReviews] = useState<Record<string, SavedLLMReview>>(loadSavedLLMReviews);
   // Session-only in-memory OpenRouter API key (never persisted to localStorage)
   const [openRouterSessionKey, setOpenRouterSessionKey] = useState<string>('');
+
+  const handleSaveLLMReview = useCallback((review: SavedLLMReview) => {
+    setSavedLLMReviews(prev => {
+      const next = { ...prev, [review.reviewKey]: review };
+      saveSavedLLMReviews(next);
+      return next;
+    });
+    // Persist permanently to data/llm-reviews/<reviewKey>.json (uncapped archive for future leak analysis)
+    void persistLLMReviewToDisk(review);
+  }, []);
+
+  // Hydrate saved AI reviews from disk archive on startup (merges with localStorage cache)
+  useEffect(() => {
+    let active = true;
+    fetchSavedLLMReviewsFromDisk().then(({ reviews }) => {
+      if (!active || Object.keys(reviews).length === 0) return;
+      setSavedLLMReviews(prev => {
+        const merged: Record<string, SavedLLMReview> = { ...prev };
+        for (const [key, diskRec] of Object.entries(reviews)) {
+          if (!merged[key] || diskRec.updatedAt >= merged[key].updatedAt) {
+            merged[key] = diskRec;
+          }
+        }
+        return merged;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleDeleteLLMReview = useCallback((reviewKey: string) => {
+    setSavedLLMReviews(prev => {
+      if (!(reviewKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[reviewKey];
+      saveSavedLLMReviews(next);
+      return next;
+    });
+  }, []);
 
   const nextHandTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -305,6 +354,9 @@ export const App: React.FC = () => {
     sessionReview.lastCompletedHand.decisionSnapshots.length > 0
       ? sessionReview.lastCompletedHand
       : null;
+  const lastHandHasSavedAIReview = Boolean(
+    lastHandForAIReview && savedLLMReviews[getHandReviewKey(lastHandForAIReview)]
+  );
 
   return (
     <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -353,6 +405,7 @@ export const App: React.FC = () => {
           onOpenAIReview={
             lastHandForAIReview ? () => setReviewingHand(lastHandForAIReview) : undefined
           }
+          hasSavedAIReview={lastHandHasSavedAIReview}
           opponentRanges={opponentRanges}
           debugMode={debugMode}
         />
@@ -392,6 +445,7 @@ export const App: React.FC = () => {
           onUpdateTargets={handleUpdateTargets}
           heroStats={sessionMemory.hero}
           reviewState={sessionReview}
+          savedLLMReviews={savedLLMReviews}
           onToggleBookmark={handleToggleBookmark}
           onOpenAIReview={hand => setReviewingHand(hand)}
         />
@@ -399,7 +453,11 @@ export const App: React.FC = () => {
 
       {reviewingHand && (
         <LLMHandReviewModal
+          key={getHandReviewKey(reviewingHand)}
           hand={reviewingHand}
+          savedReview={savedLLMReviews[getHandReviewKey(reviewingHand)]}
+          onSaveReview={handleSaveLLMReview}
+          onDeleteReview={handleDeleteLLMReview}
           sessionApiKey={openRouterSessionKey}
           onChangeSessionApiKey={setOpenRouterSessionKey}
           onClose={() => setReviewingHand(null)}

@@ -1,11 +1,16 @@
 import { defineConfig, loadEnv } from 'vite';
 import type { Plugin, Connect } from 'vite';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import react from '@vitejs/plugin-react';
 
-const MAX_BODY_BYTES = 256 * 1024; // 256 KB strict request body cap
+const MAX_BODY_BYTES = 512 * 1024; // 512 KB strict request body cap
 const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
 const MODEL_SLUG_RE = /^[a-zA-Z0-9._:/-]{2,120}$/;
+const REVIEW_KEY_RE = /^[a-zA-Z0-9_-]{3,120}$/;
+const REVIEWS_DIR = path.resolve(process.cwd(), 'data', 'llm-reviews');
+const MAX_UI_REVIEWS_RETURNED = 50;
 
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -169,6 +174,96 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
         const message = err instanceof Error ? err.message : 'Unexpected server proxy error';
         sendJson(res, 500, { error: message });
       }
+    });
+
+    // Permanent local disk archive for ALL generated LLM hand reviews (data/llm-reviews/*.json)
+    middlewares.use('/api/reviews', async (req, res, next) => {
+      if (req.url && req.url !== '/') return next();
+
+      if (req.method === 'GET') {
+        try {
+          await fs.mkdir(REVIEWS_DIR, { recursive: true });
+          const entries = await fs.readdir(REVIEWS_DIR);
+          const jsonFiles = entries.filter(f => f.endsWith('.json') && REVIEW_KEY_RE.test(f.slice(0, -5)));
+
+          const loaded: Record<string, unknown>[] = [];
+          for (const file of jsonFiles) {
+            const safeName = path.basename(file);
+            const fullPath = path.resolve(REVIEWS_DIR, safeName);
+            if (!fullPath.startsWith(REVIEWS_DIR + path.sep)) continue;
+            try {
+              const raw = await fs.readFile(fullPath, 'utf-8');
+              const parsed = JSON.parse(raw) as Record<string, unknown>;
+              if (parsed && typeof parsed === 'object' && typeof parsed.reviewKey === 'string') {
+                loaded.push(parsed);
+              }
+            } catch {
+              // Skip malformed file cleanly
+            }
+          }
+
+          loaded.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+          sendJson(res, 200, {
+            totalOnDisk: loaded.length,
+            reviews: loaded.slice(0, MAX_UI_REVIEWS_RETURNED),
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Failed to read reviews directory';
+          sendJson(res, 500, { error: message });
+        }
+        return;
+      }
+
+      if (req.method === 'POST') {
+        try {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const rawKey = typeof body.reviewKey === 'string' ? body.reviewKey.trim() : '';
+          if (!REVIEW_KEY_RE.test(rawKey)) {
+            sendJson(res, 400, { error: 'Invalid reviewKey format.' });
+            return;
+          }
+          if (!body.hand || typeof body.hand !== 'object' || !Array.isArray(body.completedTurns)) {
+            sendJson(res, 400, { error: 'Invalid review payload.' });
+            return;
+          }
+
+          // Whitelist only expected non-secret review fields (never persist credentials)
+          const safeRecord = {
+            schemaVersion: 1,
+            reviewKey: rawKey,
+            savedAtIso: new Date().toISOString(),
+            updatedAt: typeof body.updatedAt === 'number' && Number.isFinite(body.updatedAt) ? body.updatedAt : Date.now(),
+            handCount: typeof body.handCount === 'number' ? body.handCount : 0,
+            model: typeof body.model === 'string' ? body.model.slice(0, 120) : '',
+            blindMode: Boolean(body.blindMode),
+            nextDecisionIdx: typeof body.nextDecisionIdx === 'number' ? body.nextDecisionIdx : 0,
+            wrapUpCompleted: Boolean(body.wrapUpCompleted),
+            hand: body.hand,
+            completedTurns: body.completedTurns,
+          };
+
+          await fs.mkdir(REVIEWS_DIR, { recursive: true });
+          const safeFileName = `${path.basename(rawKey)}.json`;
+          const targetPath = path.resolve(REVIEWS_DIR, safeFileName);
+          if (!targetPath.startsWith(REVIEWS_DIR + path.sep)) {
+            sendJson(res, 400, { error: 'Invalid target path.' });
+            return;
+          }
+
+          await fs.writeFile(targetPath, JSON.stringify(safeRecord, null, 2), 'utf-8');
+          sendJson(res, 200, {
+            ok: true,
+            reviewKey: rawKey,
+            file: `data/llm-reviews/${safeFileName}`,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Failed to save review';
+          sendJson(res, 500, { error: message });
+        }
+        return;
+      }
+
+      sendJson(res, 405, { error: 'Method not allowed' });
     });
   };
 

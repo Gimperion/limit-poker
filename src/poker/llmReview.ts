@@ -7,6 +7,46 @@ export interface LLMChatMessage {
   content: string;
 }
 
+export interface CompletedReviewTurn {
+  id: string;
+  title: string;
+  subtitle: string;
+  userPrompt: string;
+  assistantReply: string;
+  snapshot?: HeroDecisionSnapshot;
+  isWrapUp?: boolean;
+  isFollowUp?: boolean;
+  modelUsed?: string;
+  totalTokens?: number;
+}
+
+export interface SavedLLMReview {
+  reviewKey: string;
+  handCount: number;
+  hand: ReviewedHand;
+  model: string;
+  blindMode: boolean;
+  completedTurns: CompletedReviewTurn[];
+  nextDecisionIdx: number;
+  wrapUpCompleted: boolean;
+  updatedAt: number;
+}
+
+export function createSavedLLMReview(
+  data: Omit<SavedLLMReview, 'updatedAt'>
+): SavedLLMReview {
+  return {
+    ...data,
+    updatedAt: Date.now(),
+  };
+}
+
+export function getHandReviewKey(hand: ReviewedHand): string {
+  const cards = hand.heroCards.map(c => `${c.rank}${c.suit}`).join('');
+  const board = hand.finalBoard.map(c => `${c.rank}${c.suit}`).join('');
+  return `h${hand.handCount}-${hand.heroPosition}-${cards}-${board}-${hand.finalPot}`;
+}
+
 export interface OpenRouterStatus {
   serverKeyConfigured: boolean;
   defaultModel: string;
@@ -32,6 +72,95 @@ export const OPENROUTER_MODEL_PRESETS: { id: string; label: string }[] = [
 ];
 
 const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v2';
+const REVIEWS_STORAGE_KEY = 'limit_poker_saved_llm_reviews_v1';
+const MAX_SAVED_LLM_REVIEWS = 25;
+
+export function loadSavedLLMReviews(): Record<string, SavedLLMReview> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(REVIEWS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, SavedLLMReview> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const rec = v as Partial<SavedLLMReview>;
+      if (rec.hand && Array.isArray(rec.completedTurns)) {
+        const key = typeof rec.reviewKey === 'string' && rec.reviewKey ? rec.reviewKey : k;
+        out[key] = { ...(rec as SavedLLMReview), reviewKey: key };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSavedLLMReviews(reviews: Record<string, SavedLLMReview>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const entries = Object.values(reviews)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_SAVED_LLM_REVIEWS);
+    const trimmed: Record<string, SavedLLMReview> = {};
+    for (const entry of entries) {
+      trimmed[entry.reviewKey] = entry;
+    }
+    window.localStorage.setItem(REVIEWS_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+/**
+ * Permanently saves a review JSON file on disk via the Vite BFF (`data/llm-reviews/<reviewKey>.json`).
+ * Retains ALL generated reviews without any cap for future external leak-aggregation tools.
+ */
+export async function persistLLMReviewToDisk(review: SavedLLMReview): Promise<boolean> {
+  try {
+    const res = await fetch('/api/reviews', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(review),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Loads recently saved reviews from the local disk archive (`data/llm-reviews/*.json`).
+ */
+export async function fetchSavedLLMReviewsFromDisk(): Promise<{
+  reviews: Record<string, SavedLLMReview>;
+  totalOnDisk: number;
+}> {
+  try {
+    const res = await fetch('/api/reviews', { method: 'GET', cache: 'no-store' });
+    if (!res.ok) return { reviews: {}, totalOnDisk: 0 };
+    const data = (await res.json()) as {
+      totalOnDisk?: number;
+      reviews?: unknown[];
+    };
+    const out: Record<string, SavedLLMReview> = {};
+    const list = Array.isArray(data.reviews) ? data.reviews : [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<SavedLLMReview>;
+      if (typeof rec.reviewKey === 'string' && rec.hand && Array.isArray(rec.completedTurns)) {
+        out[rec.reviewKey] = rec as SavedLLMReview;
+      }
+    }
+    return {
+      reviews: out,
+      totalOnDisk: typeof data.totalOnDisk === 'number' ? data.totalOnDisk : Object.keys(out).length,
+    };
+  } catch {
+    return { reviews: {}, totalOnDisk: 0 };
+  }
+}
 
 export function loadSavedOpenRouterModel(fallback = DEFAULT_OPENROUTER_MODEL): string {
   if (typeof window === 'undefined' || !window.localStorage) return fallback;
@@ -132,25 +261,71 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
   ].join('\n');
 }
 
+function formatSkippedHistoryLines(
+  skippedSnapshots: HeroDecisionSnapshot[]
+): string[] {
+  const lines: string[] = [];
+  let prevBoardLen = 0;
+
+  for (const snap of skippedSnapshots) {
+    if (snap.communityCards.length > prevBoardLen) {
+      const boardStr = snap.communityCards.map(cardToString).join(' ');
+      lines.push(`- **${snap.street.toUpperCase()} dealt**: **${boardStr}**`);
+      prevBoardLen = snap.communityCards.length;
+    }
+    for (const ev of snap.actionEventsDelta) {
+      lines.push(`- [${ev.street.toUpperCase()}] ${formatActionEventLine(ev)}`);
+    }
+    lines.push(
+      `- [${snap.street.toUpperCase()}] Hero (${snap.heroPosition}) chooses **${formatHeroActionLabel(snap)}**`
+    );
+  }
+  return lines;
+}
+
 /**
  * Generates the user message for one Hero decision round (Turn `snapshot.turnIndex`),
- * feeding only new actions since the prior turn plus estimated opponent ranges on flop+.
+ * feeding only new actions since the prior turn (plus a compact recap of any skipped turns
+ * when fast-forwarding directly to a later decision) and estimated opponent ranges on flop+.
  */
 export function buildDecisionTurnPrompt(params: {
   hand: ReviewedHand;
   snapshot: HeroDecisionSnapshot;
   blindMode: boolean;
   prevSnapshot?: HeroDecisionSnapshot;
+  skippedSnapshots?: HeroDecisionSnapshot[];
+  isRetrospective?: boolean;
 }): string {
-  const { snapshot, blindMode, prevSnapshot } = params;
+  const {
+    snapshot,
+    blindMode,
+    prevSnapshot,
+    skippedSnapshots = [],
+    isRetrospective = false,
+  } = params;
   const streetUpper = snapshot.street.toUpperCase();
   const potInBets = snapshot.potBefore / snapshot.betUnit;
   const lines: string[] = [];
 
-  // If the previous turn was analyzed in Blind Mode, reveal what Hero actually did before moving on
-  if (blindMode && prevSnapshot) {
+  // If the previous analyzed turn was in Blind Mode and we moved sequentially, reveal Hero's action
+  if (blindMode && prevSnapshot && skippedSnapshots.length === 0 && !isRetrospective) {
     lines.push(
       `*(Resolution of Turn ${prevSnapshot.turnIndex} — ${prevSnapshot.street.toUpperCase()}: Hero actually chose **${formatHeroActionLabel(prevSnapshot)}**.)*`
+    );
+    lines.push('');
+  }
+
+  if (skippedSnapshots.length > 0) {
+    lines.push(
+      `*(Fast-forwarded directly to Turn ${snapshot.turnIndex} — ${streetUpper}. Earlier turns are summarized below for context; focus your detailed analysis on Turn ${snapshot.turnIndex}.)*`
+    );
+    lines.push('');
+    lines.push('**Prior Action Recap (Skipped Turns):**');
+    lines.push(...formatSkippedHistoryLines(skippedSnapshots));
+    lines.push('');
+  } else if (isRetrospective) {
+    lines.push(
+      `*(Revisiting earlier Turn ${snapshot.turnIndex} — ${streetUpper} from before later streets played out. Evaluate strictly using only the information available at this decision point.)*`
     );
     lines.push('');
   }
@@ -159,7 +334,10 @@ export function buildDecisionTurnPrompt(params: {
   lines.push(`- **Hero**: ${snapshot.heroPosition} holding **${snapshot.heroCards.map(cardToString).join(' ')}**`);
 
   if (snapshot.communityCards.length > 0) {
-    const prevBoardLen = prevSnapshot?.communityCards.length ?? 0;
+    const prevBoardLen =
+      skippedSnapshots.length > 0
+        ? skippedSnapshots[skippedSnapshots.length - 1].communityCards.length
+        : prevSnapshot?.communityCards.length ?? 0;
     const boardStr = snapshot.communityCards.map(cardToString).join(' ');
     const newCards = snapshot.communityCards.slice(prevBoardLen);
     const newNote =
@@ -263,11 +441,19 @@ export function buildDecisionTurnPrompt(params: {
  * Generates the final wrap-up turn after Hero's last decision, revealing the rest
  * of the runout, showdown hands, and final result for holistic takeaways.
  */
-export function buildFinalWrapUpPrompt(hand: ReviewedHand, blindMode: boolean): string {
+export function buildFinalWrapUpPrompt(
+  hand: ReviewedHand,
+  blindMode: boolean,
+  skippedSnapshots: HeroDecisionSnapshot[] = []
+): string {
   const lines: string[] = [];
   const lastSnap = hand.decisionSnapshots[hand.decisionSnapshots.length - 1];
 
-  if (blindMode && lastSnap) {
+  if (skippedSnapshots.length > 0) {
+    lines.push('**Hand Action Leading to Final Outcome (Fast-Forwarded):**');
+    lines.push(...formatSkippedHistoryLines(skippedSnapshots));
+    lines.push('');
+  } else if (blindMode && lastSnap) {
     lines.push(
       `*(Resolution of Turn ${lastSnap.turnIndex} — ${lastSnap.street.toUpperCase()}: Hero actually chose **${formatHeroActionLabel(lastSnap)}**.)*`
     );

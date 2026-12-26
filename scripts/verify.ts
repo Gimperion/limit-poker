@@ -554,6 +554,19 @@ function testLoosePreflopAndReview(): void {
   assert(turn2Blind.includes('Resolution of Turn 1') && turn2Blind.includes('Estimated Preflop Ranges') && turn2Blind.includes('Range-Weighted Equity'),
     'Turn 2 flop prompt should reveal Turn 1 action and include opponent ranges + postflop equity');
 
+  const turn2Jump = buildDecisionTurnPrompt({
+    hand: reviewedHand,
+    snapshot: snap2!,
+    blindMode: false,
+    skippedSnapshots: [snap1!],
+  });
+  assert(
+    turn2Jump.includes('Fast-forwarded directly to Turn 2') &&
+    turn2Jump.includes('Prior Action Recap (Skipped Turns)') &&
+    turn2Jump.includes('Estimated Preflop Ranges'),
+    'Fast-forwarding to Turn 2 should recap skipped Turn 1 action and include flop opponent ranges'
+  );
+
   const wrapPrompt = buildFinalWrapUpPrompt(reviewedHand, true);
   assert(wrapPrompt.includes('Final Outcome & Wrap-Up'), 'Final wrap-up prompt should summarize hand outcome');
 
