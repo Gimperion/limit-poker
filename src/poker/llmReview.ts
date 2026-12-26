@@ -77,12 +77,33 @@ export function formatHeroActionLabel(snap: HeroDecisionSnapshot): string {
   return `Raise to $${targetBet}`;
 }
 
+function formatHeroImageSummary(hand: ReviewedHand): string {
+  const img = hand.heroImageBeforeHand;
+  if (!img || img.handsBeforeHand === 0) {
+    return 'First hand of the session (0 prior hands — neutral/unknown table image).';
+  }
+
+  const vpipStr = img.vpipPct !== null ? `~${Math.round(img.vpipPct)}%` : 'N/A';
+  const pfrStr = img.pfrPct !== null ? `~${Math.round(img.pfrPct)}%` : 'N/A';
+  const afStr =
+    img.aggressionFactor !== null
+      ? `~${img.aggressionFactor.toFixed(2)} (${img.postFlopBetsRaises} bets+raises / ${img.postFlopCalls} calls)`
+      : 'N/A (no postflop actions yet)';
+  const sampleNote =
+    img.handsBeforeHand < 15
+      ? ' (small sample — table image still forming)'
+      : '';
+
+  return `After ${img.handsBeforeHand} prior hands: **VPIP ${vpipStr}**, **PFR ${pfrStr}**, **Postflop AF ${afStr}**${sampleNote}.`;
+}
+
 /**
  * Generates the coaching system prompt explaining the exact 8-handed 4/8 Fixed-Limit
- * Hold'em rules, table texture, and multi-turn decision-by-decision coaching protocol.
+ * Hold'em rules, table texture, Hero's table image entering the hand, and multi-turn protocol.
  */
 export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
   const heroHandStr = hand.heroCards.map(cardToString).join(' ');
+  const heroImageStr = formatHeroImageSummary(hand);
   return [
     `You are an elite Fixed-Limit Texas Hold'em poker coach and quantitative strategist reviewing Hand #${hand.handCount} step-by-step with an experienced player preparing for live $4/$8 Fixed-Limit Hold'em.`,
     ``,
@@ -93,6 +114,7 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     `- **Rake**: 10% capped at $4 (No Flop, No Drop).`,
     `- **Table Texture**: Typical soft live $4/$8 game — frequent 3-to-5-way flops, a mix of loose-passive calling stations, recreational regulars, TAGs, and occasional LAGs or Nits.`,
     `- **Hero**: Seated at **${hand.heroPosition}** holding **${heroHandStr}**.`,
+    `- **Hero's Session Image (entering this hand)**: ${heroImageStr}`,
     ``,
     `## Multi-Turn Review Protocol`,
     `- You will receive **one Hero decision point per user turn** in strict chronological order (Preflop → Flop → Turn → River), with zero future-street spoilers.`,
@@ -100,6 +122,7 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     `- Stay strictly focused on **strong +EV Fixed-Limit Hold'em strategy** (NOT No-Limit Hold'em instincts!):`,
     `  - Express pot sizes and pot odds in **SB (flop/preflop)** and **BB (turn/river)**.`,
     `  - Weigh immediate pot odds, implied vs. reverse-implied odds, clean vs. dirty outs, domination risk, multi-way equity realization, protection vs. pot equity, free-card raises, waiting for the $8 turn vs. raising the $4 flop, thin value betting, and bluff-catching math in large Limit pots.`,
+    `  - Factor Hero's session image (VPIP & Aggression Factor, weighted by sample size) into how observant opponents react to Hero's raises/bluffs and into long-run balance/leak feedback.`,
     ``,
     `## Response Format for Each Decision Turn`,
     `Keep each turn crisp, math-forward, and scannable (~170–260 words):`,

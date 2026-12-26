@@ -23,6 +23,8 @@ import { estimateOpponentPreflopRange } from '../src/poker/rangeEstimator.ts';
 import { calculateRangeWeightedEquity } from '../src/poker/equity.ts';
 import {
   createEmptySessionReview,
+  buildHeroImageSnapshot,
+  startPendingHandReview,
   captureHeroDecisionSnapshot,
   recordHeroDecisionSnapshot,
   evaluateHeroDecision,
@@ -512,7 +514,23 @@ function testLoosePreflopAndReview(): void {
   });
   assert(snap2 !== null && snap2.street === 'flop' && snap2.postflopMath !== undefined, 'Should capture Turn 2 flop snapshot with postflop math');
 
+  const mockHeroImage = buildHeroImageSnapshot({
+    playerId: 0,
+    handsDealt: 25,
+    vpipCount: 6,
+    pfrCount: 4,
+    threeBetCount: 1,
+    postFlopBetsRaises: 14,
+    postFlopCalls: 7,
+    facedBetCount: 10,
+    foldedToBetCount: 4,
+    sawFlopCount: 8,
+    wentToShowdownCount: 4,
+    wonAtShowdownCount: 3,
+    recentShowdowns: [],
+  });
   let llmRev = createEmptySessionReview();
+  llmRev = startPendingHandReview(llmRev, llmSt.handCount, 400, mockHeroImage);
   llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap1, snap1!.actionLogIndexAtDecision);
   llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap2, llmSt.actionLog.length);
   llmSt.players[0].isActive = false;
@@ -521,7 +539,13 @@ function testLoosePreflopAndReview(): void {
   const reviewedHand = llmRev.lastCompletedHand!;
 
   const sysPrompt = buildHandReviewSystemPrompt(reviewedHand);
-  assert(sysPrompt.includes('$4/$8 Fixed-Limit'), 'System prompt should describe 4/8 Fixed-Limit rules');
+  assert(
+    sysPrompt.includes('$4/$8 Fixed-Limit') &&
+    sysPrompt.includes('After 25 prior hands') &&
+    sysPrompt.includes('VPIP ~24%') &&
+    sysPrompt.includes('Postflop AF ~2.00'),
+    'System prompt should include 4/8 Limit rules and Hero session VPIP & AF entering the hand'
+  );
 
   const turn1Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap1!, blindMode: true });
   assert(!turn1Blind.includes('Board:') && turn1Blind.includes('Blind Spot Analysis'), 'Turn 1 blind prompt must have no flop spoilers and hide Hero action');

@@ -6,7 +6,7 @@ import type { HeroPreflopTargets } from './preflopModel';
 import { evaluatePreflopSpot } from './preflopModel';
 import type { OpponentRangeEstimate } from './rangeEstimator';
 import { calculateRangeWeightedEquity, calculatePotOddsAndOuts } from './equity';
-import type { HeroSessionStats } from './sessionMemory';
+import type { HeroSessionStats, PlayerSessionStats } from './sessionMemory';
 
 export type LeakCategory =
   | 'loose-preflop'
@@ -105,9 +105,45 @@ export interface ShowdownPlayerRecord {
   isWinner: boolean;
 }
 
+export interface HeroImageSnapshot {
+  handsBeforeHand: number;
+  vpipPct: number | null;
+  pfrPct: number | null;
+  aggressionFactor: number | null;
+  postFlopBetsRaises: number;
+  postFlopCalls: number;
+}
+
+export function buildHeroImageSnapshot(heroPlayerStats: PlayerSessionStats | undefined): HeroImageSnapshot {
+  if (!heroPlayerStats || heroPlayerStats.handsDealt === 0) {
+    return {
+      handsBeforeHand: 0,
+      vpipPct: null,
+      pfrPct: null,
+      aggressionFactor: null,
+      postFlopBetsRaises: 0,
+      postFlopCalls: 0,
+    };
+  }
+  const n = heroPlayerStats.handsDealt;
+  const br = heroPlayerStats.postFlopBetsRaises;
+  const calls = heroPlayerStats.postFlopCalls;
+  const af = br + calls > 0 ? br / Math.max(1, calls) : null;
+
+  return {
+    handsBeforeHand: n,
+    vpipPct: (heroPlayerStats.vpipCount / n) * 100,
+    pfrPct: (heroPlayerStats.pfrCount / n) * 100,
+    aggressionFactor: af,
+    postFlopBetsRaises: br,
+    postFlopCalls: calls,
+  };
+}
+
 export interface PendingHandReview {
   handCount: number;
   heroStartChips: number;
+  heroImageBeforeHand: HeroImageSnapshot;
   decisionsEvaluated: number;
   flags: DecisionFlag[];
   decisionSnapshots: HeroDecisionSnapshot[];
@@ -120,6 +156,7 @@ export interface ReviewedHand {
   heroPosition: PositionName;
   heroBucket: PositionBucket;
   heroCards: Card[];
+  heroImageBeforeHand: HeroImageSnapshot;
   finalBoard: Card[];
   finalPot: number;
   rake: number;
@@ -178,13 +215,15 @@ export function createEmptySessionReview(): SessionReviewState {
 export function startPendingHandReview(
   prev: SessionReviewState,
   handCount: number,
-  heroStartChips: number
+  heroStartChips: number,
+  heroImageBeforeHand: HeroImageSnapshot = buildHeroImageSnapshot(undefined)
 ): SessionReviewState {
   return {
     ...prev,
     pending: {
       handCount,
       heroStartChips,
+      heroImageBeforeHand,
       decisionsEvaluated: 0,
       flags: [],
       decisionSnapshots: [],
@@ -504,6 +543,7 @@ export function recordHeroDecisionSnapshot(
       : {
           handCount: state.handCount,
           heroStartChips: state.players[0].chips + state.players[0].totalHandBet,
+          heroImageBeforeHand: buildHeroImageSnapshot(undefined),
           decisionsEvaluated: 0,
           flags: [],
           decisionSnapshots: [],
@@ -630,6 +670,7 @@ export function finalizeHandReview(
     heroPosition: heroPos,
     heroBucket,
     heroCards: [...hero.holeCards],
+    heroImageBeforeHand: pending?.heroImageBeforeHand ?? buildHeroImageSnapshot(undefined),
     finalBoard: [...completedState.communityCards],
     finalPot: completedState.pot,
     rake: completedState.rake,

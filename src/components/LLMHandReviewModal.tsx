@@ -392,6 +392,15 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                 <span className={`review-net-val ${hand.heroNet > 0 ? 'plus' : hand.heroNet < 0 ? 'minus' : ''}`}>
                   {netStr}
                 </span>
+                {hand.heroImageBeforeHand.handsBeforeHand > 0 && (
+                  <span className="muted-small" title="Hero's session table image entering this hand">
+                    · Image ({hand.heroImageBeforeHand.handsBeforeHand}h): ~
+                    {Math.round(hand.heroImageBeforeHand.vpipPct ?? 0)}% VPIP
+                    {hand.heroImageBeforeHand.aggressionFactor !== null
+                      ? ` / ${hand.heroImageBeforeHand.aggressionFactor.toFixed(1)} AF`
+                      : ''}
+                  </span>
+                )}
               </div>
             </div>
           </div>

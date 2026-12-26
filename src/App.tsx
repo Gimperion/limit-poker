@@ -29,6 +29,7 @@ import {
 import type { HeroPreflopTargets } from './poker/preflopModel';
 import {
   createEmptySessionReview,
+  buildHeroImageSnapshot,
   startPendingHandReview,
   captureHeroDecisionSnapshot,
   recordHeroDecisionSnapshot,
@@ -138,8 +139,14 @@ export const App: React.FC = () => {
     }
     commitTransition(prev => {
       const heroStartChips = prev.gameState.players[0].chips <= 0 ? 400 : prev.gameState.players[0].chips;
+      const heroImageBeforeHand = buildHeroImageSnapshot(prev.sessionMemory.byPlayer[0]);
       const nextGame = startHand(prev.gameState);
-      const nextReview = startPendingHandReview(prev.sessionReview, nextGame.handCount, heroStartChips);
+      const nextReview = startPendingHandReview(
+        prev.sessionReview,
+        nextGame.handCount,
+        heroStartChips,
+        heroImageBeforeHand
+      );
       return { nextGame, nextReview };
     });
   }, [commitTransition]);
