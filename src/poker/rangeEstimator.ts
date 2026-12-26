@@ -217,9 +217,16 @@ export function estimateOpponentPreflopRange(
   let weightedAllCombos = 0;
   let weightedLiveCombos = 0;
 
+  // Track initial blind investment for this player so range estimation mirrors live AI commitment
+  const initialBlindInvested = actionLog
+    .filter(ev => ev.street === 'preflop' && ev.seatIndex === player.id && (ev.action === 'sb' || ev.action === 'bb'))
+    .reduce((sum, ev) => sum + ev.amount, 0);
+
   for (let i = 0; i < 169; i++) {
     const h = CANONICAL_HANDS[i];
     let likelihood = 1.0;
+    let hasRaisedBefore = false;
+    let investedSoFar = initialBlindInvested;
 
     for (const ev of preEvents) {
       const probs = getPreflopActionProbabilities({
@@ -232,15 +239,19 @@ export function estimateOpponentPreflopRange(
         potSize: ev.potBefore,
         limpersBefore: ev.limpersBefore,
         playersEnteredBefore: ev.playersEnteredBefore,
+        alreadyRaisedPreflop: hasRaisedBefore,
+        alreadyInvested: investedSoFar,
       });
 
       if (ev.action === 'raise' || ev.action === 'bet') {
         likelihood *= probs.raise;
+        hasRaisedBefore = true;
       } else if (ev.action === 'call' || ev.action === 'check') {
         likelihood *= probs.call;
       } else if (ev.action === 'fold') {
         likelihood *= probs.fold;
       }
+      investedSoFar += ev.amount;
     }
 
     handLikelihoods[i] = likelihood;

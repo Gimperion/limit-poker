@@ -254,14 +254,14 @@ header h1 {
 }
 
 /* Seat Positions around Capsule Table (pushed slightly toward rail to open bet lanes) */
-.seat-0 { bottom: -8%; left: 50%; transform: translateX(-50%) rotateX(-12deg) translateZ(60px); } /* Hero */
-.seat-1 { bottom: 1%; left: 8%; transform: rotateX(-12deg) translateZ(60px); }
+.seat-0 { bottom: -1%; left: 50%; transform: translateX(-50%) rotateX(-12deg) translateZ(60px); } /* Hero */
+.seat-1 { bottom: 6%; left: 9%; transform: rotateX(-12deg) translateZ(60px); }
 .seat-2 { top: 50%; left: -2%; transform: translateY(-50%) rotateX(-12deg) translateZ(60px); }
 .seat-3 { top: -1%; left: 8%; transform: rotateX(-12deg) translateZ(60px); }
 .seat-4 { top: -7%; left: 50%; transform: translateX(-50%) rotateX(-12deg) translateZ(60px); }
 .seat-5 { top: -1%; right: 8%; transform: rotateX(-12deg) translateZ(60px); }
 .seat-6 { top: 50%; right: -2%; transform: translateY(-50%) rotateX(-12deg) translateZ(60px); }
-.seat-7 { bottom: 1%; right: 8%; transform: rotateX(-12deg) translateZ(60px); }
+.seat-7 { bottom: 6%; right: 9%; transform: rotateX(-12deg) translateZ(60px); }
 
 /* Player Badge Indicators */
 .badge-dealer, .badge-blind {
@@ -1055,13 +1055,13 @@ header h1 {
   gap: 6px;
 }
 
-.popover-seat-1 { bottom: 22%; left: 16%; }
+.popover-seat-1 { bottom: 25%; left: 16%; }
 .popover-seat-2 { top: 24%; left: 14%; }
 .popover-seat-3 { top: 18%; left: 16%; }
 .popover-seat-4 { top: 16%; left: 50%; transform: translateX(-50%); }
 .popover-seat-5 { top: 18%; right: 16%; }
 .popover-seat-6 { top: 24%; right: 14%; }
-.popover-seat-7 { bottom: 22%; right: 16%; }
+.popover-seat-7 { bottom: 25%; right: 16%; }
 
 .range-popover-header {
   display: flex;

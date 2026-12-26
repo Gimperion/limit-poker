@@ -33,8 +33,8 @@ export const AI_PROFILES: AIProfile[] = [
     style: 'LAG',
     isPositionAware: false,
     baseChenThreshold: 3.0,
-    raiseChenThreshold: 5.0,
-    randomnessFactor: 1.5,
+    raiseChenThreshold: 6.2,
+    randomnessFactor: 1.4,
     postFlopAggression: 0.90,
     historyAwareness: 0.20,
   },
@@ -218,6 +218,8 @@ export interface PreflopProbabilityParams {
   potSize: number;
   limpersBefore: number;
   playersEnteredBefore: number;
+  alreadyRaisedPreflop?: boolean;
+  alreadyInvested?: number;
 }
 
 export interface ActionProbabilities {
@@ -242,56 +244,76 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     potSize,
     limpersBefore,
     playersEnteredBefore,
+    alreadyRaisedPreflop = false,
+    alreadyInvested = 0,
   } = params;
 
   const isCapped = raisesCount >= 4;
   const rawChen = calculateChenScore(holeCards);
+  // Don't apply cold-facing domination penalty when we already raised and are just calling 1 more small bet
+  const effectiveRaisesForContext = alreadyRaisedPreflop && toCall <= 4 ? 0 : raisesCount;
   const contextBonus = getPreflopHandContextBonus(
     holeCards,
     limpersBefore,
-    raisesCount,
+    effectiveRaisesForContext,
     playersEnteredBefore
   );
   const effectiveScore = rawChen + contextBonus;
 
   const posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
 
-  // Calibrated baseline shifts to align Chen scores with realistic 8-handed 4/8 Limit frequencies
-  const callShift = -0.35;
-  const raiseShift = -0.75;
+  // Calibrated baseline shifts for realistic live 8-handed 4/8 Limit Hold'em:
+  // More multi-way limping/calling and noticeably less aggressive preflop raising & 3-betting.
+  const callShift = -0.45;
+  const raiseShift = 0.85;
   let callThreshold = profile.baseChenThreshold + callShift + posMod;
   let raiseThreshold = profile.raiseChenThreshold + raiseShift + posMod;
 
-  // Archetype PFR-to-VPIP discipline: TAGs raise most hands they enter; STANDARD live 4/8 regs limp more
+  // Archetype PFR-to-VPIP discipline calibrated to typical 4/8 Limit tables
   if (profile.style === 'TAG') {
-    callThreshold += 0.35;
-    raiseThreshold -= 1.45;
+    callThreshold += 0.45;
+    raiseThreshold -= 1.15;
   } else if (profile.style === 'STANDARD') {
-    raiseThreshold += 0.65;
+    raiseThreshold += 0.85;
   } else if (profile.style === 'NIT') {
-    raiseThreshold -= 0.75;
+    raiseThreshold += 0.20;
   }
 
   // Slight tightening for offsuit non-drawing hands in already crowded pots (handled alongside drawing boost)
   if (playersEnteredBefore > 0) {
     callThreshold += Math.min(3, playersEnteredBefore) * 0.12;
-    raiseThreshold += Math.min(3, playersEnteredBefore) * 0.25;
+    raiseThreshold += Math.min(3, playersEnteredBefore) * 0.28;
   }
 
   // Action facing us
-  if (raisesCount >= 1) {
-    // Facing an open raise
-    callThreshold += 1.4;
-    raiseThreshold += 2.0;
-  }
-  if (raisesCount >= 2) {
-    // Facing a 3-bet or cap
-    callThreshold += 1.7;
-    raiseThreshold += 2.8;
-  }
-  if (toCall >= 8) {
-    // Cold-calling 2+ bets is tighter than completing 1 bet
-    callThreshold += 0.9;
+  if (alreadyRaisedPreflop && toCall > 0) {
+    // A player who already raised preflop ($8+) has strong pot commitment in 4/8 Limit:
+    // calling 1 extra small bet ($4) vs a 3-bet/cap is nearly automatic given 5:1–9:1 pot odds,
+    // while 4-betting/capping still requires genuine premiums.
+    if (toCall <= 4) {
+      callThreshold -= 4.5;
+    } else {
+      // Facing 2+ cold bets after opening (e.g., 3-bet + cap behind)
+      callThreshold += 0.6;
+    }
+    if (raisesCount >= 1) raiseThreshold += 2.75;
+    if (raisesCount >= 2) raiseThreshold += 3.3;
+  } else {
+    const facingSingleBetAfterLimping = alreadyInvested >= 4 && toCall <= 4;
+    if (raisesCount >= 1) {
+      // Facing an open raise (limpers/BB facing 1 bet are stickier than cold callers)
+      callThreshold += facingSingleBetAfterLimping ? 0.55 : 1.45;
+      raiseThreshold += 2.75;
+    }
+    if (raisesCount >= 2) {
+      // Facing a 3-bet or cap cold
+      callThreshold += 1.75;
+      raiseThreshold += 3.3;
+    }
+    if (toCall >= 8) {
+      // Cold-calling 2+ bets is tighter than completing 1 bet
+      callThreshold += 0.95;
+    }
   }
 
   // Pot odds modifier when facing a bet
@@ -300,18 +322,25 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     // Benchmark against 2.2:1 preflop odds so standard opens aren't artificially penalized
     // while multi-way limped / BB defense pots (4:1 to 9:1) get realistic looseness.
     const oddsMod = Math.log2(potRatio / 2.2) * 0.85;
-    callThreshold -= clamp(oddsMod, -1.0, 2.4);
+    callThreshold -= clamp(oddsMod, -1.0, 2.5);
   }
 
-  // Soft probabilistic cutoffs via logistic sigmoid (eliminates mechanical cliffs)
-  const temp = Math.max(0.55, profile.randomnessFactor * 0.72);
+  // Soft probabilistic cutoffs via logistic sigmoid.
+  // Use a tighter temperature on raises so preflop aggression is much less likely to be sampled from weak/marginal tails.
+  const callTemp = Math.max(0.55, profile.randomnessFactor * 0.72);
+  const raiseTemp = Math.max(0.36, profile.randomnessFactor * 0.44);
 
-  let pContinue = toCall === 0 ? 1.0 : sigmoid((effectiveScore - callThreshold) / temp);
-  let pRaiseRaw = isCapped ? 0 : sigmoid((effectiveScore - raiseThreshold) / temp);
+  let pContinue = toCall === 0 ? 1.0 : sigmoid((effectiveScore - callThreshold) / callTemp);
+  let pRaiseRaw = isCapped ? 0 : sigmoid((effectiveScore - raiseThreshold) / raiseTemp);
+
+  // Preflop raisers facing 1 extra small bet ($4) in 4/8 Limit virtually always call (pot odds 4.5:1+)
+  if (alreadyRaisedPreflop && toCall > 0 && toCall <= 4) {
+    pContinue = Math.max(pContinue, potSize / toCall >= 4.0 ? 0.99 : 0.96);
+  }
 
   // Calling stations (LP) rarely raise preflop except true premiums
-  if (profile.style === 'LP' && rawChen < 11) {
-    pRaiseRaw *= 0.35;
+  if (profile.style === 'LP' && rawChen < 12) {
+    pRaiseRaw *= 0.20;
   }
 
   // When continuing is free (BB option), raise probability is bounded cleanly
@@ -499,6 +528,13 @@ export function makeAIDecision(params: {
       actionLog
     );
 
+    const selfPlayer = players?.[seatIndex];
+    const alreadyRaisedPreflop = Boolean(
+      selfPlayer?.streetActions?.preflop?.includes('raise') ||
+      actionLog?.some(ev => ev.street === 'preflop' && ev.seatIndex === seatIndex && ev.action === 'raise')
+    );
+    const alreadyInvested = selfPlayer?.streetBets?.preflop ?? 0;
+
     const probs = getPreflopActionProbabilities({
       profile,
       holeCards,
@@ -509,6 +545,8 @@ export function makeAIDecision(params: {
       potSize,
       limpersBefore,
       playersEnteredBefore,
+      alreadyRaisedPreflop,
+      alreadyInvested,
     });
 
     // Subtle cross-hand preflop adaptation for aware players facing a known Nit or Maniac raiser
@@ -519,18 +557,22 @@ export function makeAIDecision(params: {
       if (rates.sampleSize >= 12) {
         const memWeight = clamp((rates.sampleSize - 10) / 20, 0, 1) * awareness;
         if (rates.pfr < 0.08 && toCall > 0) {
-          // Very nitty raiser -> tighten up calling/3-betting slightly
+          // Very nitty raiser -> tighten up calling/3-betting slightly (but don't force preflop raisers to fold to $4)
           const shift = 0.22 * memWeight;
           probs.raise = Math.max(0, probs.raise * (1 - shift));
-          probs.call = Math.max(0, probs.call * (1 - shift * 0.7));
-          probs.fold = Math.max(0, 1 - probs.raise - probs.call);
+          if (!(alreadyRaisedPreflop && toCall <= 4)) {
+            probs.call = Math.max(0, probs.call * (1 - shift * 0.7));
+            probs.fold = Math.max(0, 1 - probs.raise - probs.call);
+          } else {
+            probs.call = Math.max(0, 1 - probs.raise - probs.fold);
+          }
         } else if (rates.pfr > 0.28 && toCall > 0) {
           // Very loose raiser -> defend / 3-bet slightly lighter
           const boost = 0.16 * memWeight;
           const move = probs.fold * boost;
           probs.fold -= move;
-          probs.call += move * 0.65;
-          probs.raise += move * 0.35;
+          probs.call += move * 0.72;
+          probs.raise += move * 0.28;
         }
       }
     }
@@ -604,9 +646,14 @@ export function makeAIDecision(params: {
   callCutoff += fieldMod * 0.9;
 
   // Big-bet street dynamics ($4 Flop -> $8 Turn/River)
-  // On flop, cheap bets allow peels with overcards/gutshots/bottom pair; on turn/river ($8), tighter!
+  // On flop, cheap bets allow peels with overcards/gutshots/bottom pair and more active opening bets;
+  // on turn/river ($8), tighter!
   if (street === 'flop') {
     callCutoff -= 3.5; // Easier flop peels in 4/8 Limit
+    if (toCall === 0) {
+      // Opening a cheap $4 flop bet when checked to is significantly looser than raising a bet
+      raiseCutoff -= 6.5;
+    }
   } else if (street === 'turn') {
     callCutoff += 3.5; // Turn peel-or-fold inflection when bet doubles to $8
     raiseCutoff += 2.0;
@@ -760,29 +807,94 @@ export function makeAIDecision(params: {
   // TACTICAL LIMIT HOLD'EM PLAYS (C-bet, Check to PFA, Check-Raise, Slowplay, Free Card)
   // =========================================================================
   let tacticalRaiseBonus = 0; // Shifts effective raise probability
+  let tacticalBetFloorProb = 0; // Direct minimum bet probability for realistic flop c-bets & LP stabs
   let forceCheckTrap = false;
 
+  const opponentsBehind = activeOpponents.filter(op => getPostFlopOrder(op.id, btnIndex, 8) > myOrder).length;
+  const hasRealFlopPiece =
+    (usesHoleCardForMade && handEval.type >= HandRankType.OnePair) ||
+    draws.hasFlushDraw ||
+    draws.hasOESD ||
+    draws.isComboDraw;
+  const hasSoftFlopEquity =
+    hasRealFlopPiece ||
+    draws.overcardCount >= 2 ||
+    (draws.hasGutshot && draws.overcardCount >= 1);
+
   if (toCall === 0) {
-    // 1. Continuation Bet (Flop, PFA, checked to us)
+    // 1. Continuation Bet (Flop, PFA, checked to us — both HU/3-way and multi-way!)
     if (street === 'flop' && isPreflopAggressor) {
       const boardFavorable =
         boardTexture.wetness === 'dry' ||
         boardTexture.highCardTier === 'ace-high' ||
         boardTexture.highCardTier === 'broadway';
-      if (activePlayersCount <= 3 && boardFavorable) {
-        if (profile.style === 'TAG' || profile.style === 'LAG') {
-          tacticalRaiseBonus += 18;
-        } else if (profile.style === 'STANDARD') {
-          tacticalRaiseBonus += 11;
-        } else if (profile.style === 'NIT') {
-          tacticalRaiseBonus += 4;
-        }
-      } else if (activePlayersCount <= 3) {
-        tacticalRaiseBonus += agg * 9;
+
+      let baseCbet =
+        profile.style === 'LAG' ? 0.84 :
+        profile.style === 'TAG' ? 0.76 :
+        profile.style === 'STANDARD' ? 0.64 :
+        profile.style === 'NIT' ? 0.54 :
+        0.24; // LP stays mostly passive unless they hit
+
+      // Scale smoothly by field size (more selective in 4-5+ way pots, not 0%!)
+      if (activePlayersCount === 2) baseCbet += 0.10;
+      else if (activePlayersCount === 4) baseCbet -= 0.19;
+      else if (activePlayersCount >= 5) baseCbet -= 0.30;
+
+      if (boardFavorable) baseCbet += 0.08;
+      else if (boardTexture.wetness === 'very-wet') baseCbet -= 0.12;
+
+      if (hasRealFlopPiece) {
+        baseCbet += 0.16;
+      } else if (hasSoftFlopEquity) {
+        baseCbet += 0.06;
+      } else if (activePlayersCount >= 4) {
+        // Total air into 4+ players: often checks back rather than firing blindly
+        baseCbet -= 0.24;
       }
+
+      tacticalRaiseBonus += activePlayersCount <= 3 ? (10 + agg * 10) : (5 + agg * 7);
+      tacticalBetFloorProb = Math.max(tacticalBetFloorProb, clamp(baseCbet, 0.10, 0.90));
     }
 
-    // 2. OOP Non-Aggressor: default to checking to the PFA instead of donk-betting!
+    // 2. Late-Position Flop Bet when Checked To in Multi-way / Limped Pots
+    // In live 4/8 Limit, when early/mid players check the flop around to CO/BTN, late position frequently bets!
+    if (
+      street === 'flop' &&
+      !pfaActiveAndYetToAct &&
+      (opponentsBehind === 0 || (opponentsBehind === 1 && activePlayersCount >= 3))
+    ) {
+      const isLast = opponentsBehind === 0;
+      const styleScale =
+        profile.style === 'LAG' ? 1.25 :
+        profile.style === 'TAG' ? 1.12 :
+        profile.style === 'STANDARD' ? 0.95 :
+        profile.style === 'NIT' ? 0.68 :
+        0.38; // LP Calling Station still checks back much more often
+
+      tacticalRaiseBonus += (isLast ? 8.5 : 4.5) * styleScale;
+
+      let lpBetProb = 0;
+      if (usesHoleCardForMade && handEval.type >= HandRankType.OnePair) {
+        // Any real pair (top/mid/bottom/pocket pair) checked to in late position bets frequently
+        lpBetProb = (isLast ? 0.68 : 0.46) * styleScale;
+      } else if (draws.isComboDraw || draws.hasFlushDraw || draws.hasOESD) {
+        // Strong draws in position bet for value (multi-way) & free-card leverage
+        lpBetProb = (isLast ? 0.56 : 0.36) * styleScale;
+      } else if (hasSoftFlopEquity) {
+        // Two overcards or gutshot + overcard
+        lpBetProb = (isLast ? 0.34 : 0.18) * styleScale;
+      } else if (isLast && boardTexture.wetness === 'dry') {
+        // Occasional positional stab on a dry checked-to board
+        lpBetProb = 0.16 * styleScale;
+      } else if (isLast) {
+        lpBetProb = 0.08 * styleScale;
+      }
+
+      tacticalBetFloorProb = Math.max(tacticalBetFloorProb, clamp(lpBetProb, 0, 0.85));
+    }
+
+    // 3. OOP Non-Aggressor: default to checking to the PFA instead of donk-betting!
     if (street === 'flop' && !isPreflopAggressor && pfaActiveAndYetToAct) {
       if (profile.style === 'TAG' || profile.style === 'STANDARD' || profile.style === 'NIT') {
         // Strong hands may check-raise trap; medium/weak hands check to PFA
@@ -796,7 +908,7 @@ export function makeAIDecision(params: {
       }
     }
 
-    // 3. Dry-flop slowplay with monster (Set / Full House / Quads / Top Two) to raise the $8 turn!
+    // 4. Dry-flop slowplay with monster (Set / Full House / Quads / Top Two) to raise the $8 turn!
     if (
       street === 'flop' &&
       boardTexture.wetness === 'dry' &&
@@ -913,14 +1025,24 @@ export function makeAIDecision(params: {
   let pContinue = toCall === 0 ? 1.0 : sigmoid((strength - callCutoff) / temp);
   let pRaise = isCapped ? 0 : sigmoid((effectiveRaiseStrength - raiseCutoff) / temp);
 
-  // Blend in equity-driven semi-bluff probability
+  // Blend in equity-driven semi-bluff probability & tactical flop c-bet / late-position bet tendency
   if (semiBluffProb > 0 && !isCapped) {
     pRaise = Math.max(pRaise, Math.min(0.65, pRaise + semiBluffProb * (1 - pRaise)));
   }
+  if (tacticalBetFloorProb > 0 && toCall === 0 && !isCapped && !forceCheckTrap) {
+    pRaise = Math.max(pRaise, tacticalBetFloorProb);
+  }
 
   // Calling Stations stay passive unless genuinely holding a strong hand
-  if (profile.style === 'LP' && strength < 42) {
-    pRaise *= 0.25;
+  // (avoid double-penalizing LP when they hold a real pair checked all the way to them on the flop button)
+  const lpFlopButtonPair =
+    street === 'flop' &&
+    toCall === 0 &&
+    opponentsBehind === 0 &&
+    usesHoleCardForMade &&
+    handEval.type >= HandRankType.OnePair;
+  if (profile.style === 'LP' && strength < 42 && !lpFlopButtonPair) {
+    pRaise *= 0.28;
   }
 
   // Hard sanity guardrails so bots never fold the nuts or call river 4-bets with 7-high
@@ -987,8 +1109,8 @@ export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', Sty
   LAG: {
     isPositionAware: false,
     baseChenThreshold: { min: 2.5, max: 3.5 },
-    raiseChenThreshold: { min: 4.5, max: 5.0 },
-    randomnessFactor: { min: 1.2, max: 1.8 },
+    raiseChenThreshold: { min: 5.4, max: 6.4 },
+    randomnessFactor: { min: 1.1, max: 1.6 },
     postFlopAggression: { min: 0.85, max: 0.95 },
     historyAwareness: { min: 0.10, max: 0.30 },
   },
@@ -1006,16 +1128,16 @@ export function getRandomAIProfile(name?: string): AIProfile {
   const roll = Math.random() * 100;
   let style: 'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT';
 
-  if (roll < 45) {
+  if (roll < 44) {
     style = 'STANDARD';
-  } else if (roll < 65) {
-    style = 'TAG';
-  } else if (roll < 88) {
+  } else if (roll < 74) {
     style = 'LP';
-  } else if (roll < 94) {
-    style = 'LAG';
-  } else {
+  } else if (roll < 90) {
+    style = 'TAG';
+  } else if (roll < 96) {
     style = 'NIT';
+  } else {
+    style = 'LAG';
   }
 
   const sample = (range: { min: number; max: number }, decimals = 1) => {

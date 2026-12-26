@@ -41,14 +41,14 @@ const BETTING_STREETS = new Set<string>(['preflop', 'flop', 'turn', 'river']);
 
 // Bet bubble coordinates positioned in the open felt lane between each seat and the center board
 const betPositions = [
-  { bottom: '24%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 0 (Hero)
-  { bottom: '26%', left: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                    // Seat 1
+  { bottom: '26.5%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },    // Seat 0 (Hero)
+  { bottom: '27.5%', left: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                    // Seat 1
   { top: '50%', left: '16.5%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },      // Seat 2
   { top: '25%', left: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                       // Seat 3
   { top: '23%', left: '50%', transform: 'translateX(-50%) rotateX(-12deg) translateZ(65px)' },        // Seat 4
   { top: '25%', right: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                      // Seat 5
   { top: '50%', right: '16.5%', transform: 'translateY(-50%) rotateX(-12deg) translateZ(65px)' },     // Seat 6
-  { bottom: '26%', right: '23.5%', transform: 'rotateX(-12deg) translateZ(65px)' },                   // Seat 7
+  { bottom: '27.5%', right: '24%', transform: 'rotateX(-12deg) translateZ(65px)' },                   // Seat 7
 ];
 
 function classifyAggressiveEvent(ev: ActionEvent): {
