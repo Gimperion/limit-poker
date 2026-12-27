@@ -408,7 +408,9 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         title: 'Final Wrap-Up · Outcome & Takeaways',
         subtitle: hand.reachedShowdown
           ? `Showdown · Pot $${hand.finalPot.toFixed(0)}`
-          : `Hand Result · Pot $${hand.finalPot.toFixed(0)}`,
+          : hand.rabbitHunt?.undealtBoardCards.length
+            ? `Ended Early · Rabbit Runout · Pot $${hand.finalPot.toFixed(0)}`
+            : `Ended Early · Villain Reveal · Pot $${hand.finalPot.toFixed(0)}`,
         userPrompt,
         assistantReply: res.content,
         isWrapUp: true,
@@ -490,8 +492,18 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         ? `Start Turn 1 (${snapshots[0].street.toUpperCase()})`
         : `Next Turn → Turn ${snapshots[nextDecisionIdx].turnIndex} (${snapshots[nextDecisionIdx].street.toUpperCase()})`
       : !wrapUpCompleted
-        ? 'Final Wrap-Up (Showdown & Takeaways)'
+        ? hand.reachedShowdown
+          ? 'Final Wrap-Up (Showdown & Takeaways)'
+          : hand.rabbitHunt
+            ? 'Final Wrap-Up (Rabbit Hunt & What-Ifs)'
+            : 'Final Wrap-Up (Outcome & Takeaways)'
         : 'All Turns Complete';
+
+  const rabbitKeyVillains = useMemo(() => {
+    if (!hand.rabbitHunt) return [];
+    const keySet = new Set(hand.rabbitHunt.keyVillainSeats);
+    return hand.rabbitHunt.villainHands.filter(v => keySet.has(v.seatIndex));
+  }, [hand.rabbitHunt]);
 
   const netStr = `${hand.heroNet > 0 ? '+' : hand.heroNet < 0 ? '-' : ''}$${Math.abs(hand.heroNet).toFixed(hand.heroNet % 1 === 0 ? 0 : 2)}`;
 
@@ -737,6 +749,21 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                   )}
                 </div>
 
+                {/* Rabbit-hunted remaining board cards (only revealed after Wrap-Up on early-ending hands) */}
+                {wrapUpCompleted &&
+                  focusedTurnIndex === null &&
+                  hand.rabbitHunt &&
+                  hand.rabbitHunt.undealtBoardCards.length > 0 && (
+                    <div className="llm-stat-row">
+                      <span className="llm-rabbit-tag">Rabbit</span>
+                      <span className="review-cards-inline llm-rabbit-cards-group">
+                        {hand.rabbitHunt.undealtBoardCards.map((c, idx) => (
+                          <InlineCardPill key={idx} card={c} />
+                        ))}
+                      </span>
+                    </div>
+                  )}
+
                 {/* Pot & Facing */}
                 <div className="llm-stat-grid-2">
                   <div className="math-cell">
@@ -914,6 +941,76 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                         </span>
                       </div>
                       <div className="muted-small">{sh.handName}</div>
+                    </div>
+                  ))}
+                  {hand.rabbitHunt?.heroFoldedEarly && (
+                    <div className="llm-villain-range-item llm-rabbit-hero-row">
+                      <div className="llm-villain-range-head">
+                        <span>
+                          <strong>Hero</strong> ({hand.heroPosition})
+                          <span className="llm-rabbit-tag" style={{ marginLeft: '5px' }}>What-If</span>
+                        </span>
+                        <span className="review-cards-inline">
+                          {hand.heroCards.map((c, i) => (
+                            <InlineCardPill key={i} card={c} />
+                          ))}
+                        </span>
+                      </div>
+                      <div className="muted-small">
+                        {hand.rabbitHunt.heroFinalHandName}
+                        {hand.rabbitHunt.hypotheticalWinnerSeats.includes(0) ? ' · Would win/tie' : ''}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Rabbit Hunt & Villain Reveal Card (only shown after Wrap-Up when hand ended early) */}
+            {wrapUpCompleted && !hand.reachedShowdown && hand.rabbitHunt && (
+              <div className="llm-left-card">
+                <div className="llm-left-card-title">
+                  <span>Rabbit Hunt &amp; What-If</span>
+                  <span className="llm-rabbit-tag">
+                    {hand.rabbitHunt.undealtBoardCards.length > 0
+                      ? `+${hand.rabbitHunt.undealtBoardCards.length} card${hand.rabbitHunt.undealtBoardCards.length === 1 ? '' : 's'}`
+                      : 'Unshown'}
+                  </span>
+                </div>
+                <div className="llm-villain-range-list">
+                  <div className="llm-villain-range-item llm-rabbit-hero-row">
+                    <div className="llm-villain-range-head">
+                      <span>
+                        <strong>Hero</strong> ({hand.heroPosition})
+                        {hand.rabbitHunt.hypotheticalWinnerSeats.includes(0) ? ' ★' : ''}
+                      </span>
+                      <span className="review-cards-inline">
+                        {hand.heroCards.map((c, i) => (
+                          <InlineCardPill key={i} card={c} />
+                        ))}
+                      </span>
+                    </div>
+                    <div className="muted-small">{hand.rabbitHunt.heroFinalHandName}</div>
+                  </div>
+                  {rabbitKeyVillains.map(v => (
+                    <div key={v.seatIndex} className="llm-villain-range-item">
+                      <div className="llm-villain-range-head">
+                        <span>
+                          <strong>{v.playerName}</strong> ({v.position})
+                          {hand.rabbitHunt!.hypotheticalWinnerSeats.includes(v.seatIndex) ? ' ★' : ''}
+                        </span>
+                        <span className="review-cards-inline">
+                          {v.holeCards.map((c, i) => (
+                            <InlineCardPill key={i} card={c} />
+                          ))}
+                        </span>
+                      </div>
+                      <div className="muted-small">
+                        {v.handNameOnFullBoard} ·{' '}
+                        {v.isActualWinner
+                          ? 'Won uncontested'
+                          : `Folded ${v.foldedOnStreet ?? 'early'}`}
+                      </div>
                     </div>
                   ))}
                 </div>

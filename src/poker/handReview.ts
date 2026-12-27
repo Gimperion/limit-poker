@@ -2,6 +2,7 @@ import type { Card } from './deck';
 import { cardToString } from './deck';
 import type { ActionEvent, BettingStreet, GameState, PositionBucket, PositionName } from './gameEngine';
 import { getSeatPosition, getPositionBucket } from './gameEngine';
+import { evaluate7CardHand, compareScores } from './evaluator';
 import type { HeroPreflopTargets } from './preflopModel';
 import { evaluatePreflopSpot } from './preflopModel';
 import type { OpponentRangeEstimate } from './rangeEstimator';
@@ -105,6 +106,32 @@ export interface ShowdownPlayerRecord {
   isWinner: boolean;
 }
 
+export interface RabbitHuntPlayerRecord {
+  seatIndex: number;
+  playerName: string;
+  position: PositionName;
+  holeCards: Card[];
+  handNameOnFullBoard: string;
+  foldedOnStreet: BettingStreet | null;
+  voluntarilyEnteredPot: boolean;
+  sawFlop: boolean;
+  activeAtHeroLastDecision: boolean;
+  isActualWinner: boolean;
+  vsHeroOnFullBoard: 'beats' | 'ties' | 'loses';
+}
+
+export interface RabbitHuntData {
+  endedEarly: boolean;
+  heroFoldedEarly: boolean;
+  actualBoardCount: number;
+  undealtBoardCards: Card[];
+  fullBoard: Card[];
+  heroFinalHandName: string;
+  villainHands: RabbitHuntPlayerRecord[];
+  keyVillainSeats: number[];
+  hypotheticalWinnerSeats: number[];
+}
+
 export interface HeroImageSnapshot {
   handsBeforeHand: number;
   vpipPct: number | null;
@@ -167,6 +194,7 @@ export interface ReviewedHand {
   heroHandName?: string;
   winnerSummaries: string[];
   showdownHands: ShowdownPlayerRecord[];
+  rabbitHunt?: RabbitHuntData;
   decisionsEvaluated: number;
   flags: DecisionFlag[];
   decisionSnapshots: HeroDecisionSnapshot[];
@@ -605,6 +633,150 @@ function buildCompactActionSummary(state: GameState): string[] {
 }
 
 /**
+ * Rabbit-chases the remaining undealt streets to the river (following standard
+ * burn-and-deal order from the remaining deck without mutating GameState) and
+ * evaluates Hero + all villains on the full 5-card board so the Final Wrap-Up
+ * review turn can walk through "what-if" scenarios whenever a hand ends early.
+ */
+function buildRabbitHuntData(
+  completedState: GameState,
+  decisionSnapshots: HeroDecisionSnapshot[]
+): RabbitHuntData | undefined {
+  const hero = completedState.players[0];
+  if (!hero || hero.holeCards.length !== 2) return undefined;
+
+  const actualBoardCount = completedState.communityCards.length;
+  const fullBoard: Card[] = [...completedState.communityCards];
+  const remainingDeck: Card[] = [...completedState.deck];
+
+  // Mirror gameEngine.advanceStreet burn-and-deal order
+  if (fullBoard.length === 0 && remainingDeck.length >= 4) {
+    remainingDeck.pop(); // burn
+    fullBoard.push(remainingDeck.pop()!, remainingDeck.pop()!, remainingDeck.pop()!);
+  }
+  if (fullBoard.length === 3 && remainingDeck.length >= 2) {
+    remainingDeck.pop(); // burn
+    fullBoard.push(remainingDeck.pop()!);
+  }
+  if (fullBoard.length === 4 && remainingDeck.length >= 2) {
+    remainingDeck.pop(); // burn
+    fullBoard.push(remainingDeck.pop()!);
+  }
+  // Safety fallback if deck state was non-standard
+  while (fullBoard.length < 5 && remainingDeck.length > 0) {
+    fullBoard.push(remainingDeck.pop()!);
+  }
+
+  if (fullBoard.length < 5) return undefined;
+
+  const undealtBoardCards = fullBoard.slice(actualBoardCount);
+  const heroEval = evaluate7CardHand(hero.holeCards, fullBoard);
+  const winnerSet = new Set(completedState.winners);
+  const sawFlopSet = new Set(completedState.sawFlopPlayerIds);
+  const lastSnap =
+    decisionSnapshots.length > 0
+      ? decisionSnapshots[decisionSnapshots.length - 1]
+      : null;
+  const activeAtLastSnapSet = new Set<number>(
+    lastSnap ? lastSnap.activeOpponents.map(o => o.seatIndex) : []
+  );
+
+  // Track fold street and voluntary pot entry per seat from actionLog
+  const foldedStreetBySeat = new Map<number, BettingStreet>();
+  const voluntaryPotSeats = new Set<number>();
+  for (const ev of completedState.actionLog) {
+    if (ev.action === 'fold') {
+      foldedStreetBySeat.set(ev.seatIndex, ev.street);
+    } else if (ev.action === 'call' || ev.action === 'bet' || ev.action === 'raise') {
+      voluntaryPotSeats.add(ev.seatIndex);
+    }
+  }
+
+  const villainEvals = new Map<number, number[]>();
+  const villainHands: RabbitHuntPlayerRecord[] = [];
+
+  for (const p of completedState.players) {
+    if (p.isHero || p.holeCards.length !== 2) continue;
+    const vEval = evaluate7CardHand(p.holeCards, fullBoard);
+    villainEvals.set(p.id, vEval.score);
+
+    const cmp = compareScores(vEval.score, heroEval.score);
+    const vsHeroOnFullBoard: 'beats' | 'ties' | 'loses' =
+      cmp > 0 ? 'beats' : cmp < 0 ? 'loses' : 'ties';
+
+    villainHands.push({
+      seatIndex: p.id,
+      playerName: p.name.split(' ')[0],
+      position: getSeatPosition(p.id, completedState.btnIndex),
+      holeCards: [...p.holeCards],
+      handNameOnFullBoard: vEval.name,
+      foldedOnStreet: p.isActive ? null : (foldedStreetBySeat.get(p.id) ?? 'preflop'),
+      voluntarilyEnteredPot: voluntaryPotSeats.has(p.id),
+      sawFlop: sawFlopSet.has(p.id),
+      activeAtHeroLastDecision: lastSnap ? activeAtLastSnapSet.has(p.id) : p.isActive,
+      isActualWinner: winnerSet.has(p.id),
+      vsHeroOnFullBoard,
+    });
+  }
+
+  // Select key villains relevant for "what-if" review (actual winner, flop/pot contenders, or postflop opponents at Hero's last turn)
+  let keyVillainSeats = villainHands
+    .filter(
+      v =>
+        v.isActualWinner ||
+        v.sawFlop ||
+        v.voluntarilyEnteredPot ||
+        (lastSnap !== null && lastSnap.street !== 'preflop' && v.activeAtHeroLastDecision)
+    )
+    .map(v => v.seatIndex);
+
+  // Fallback for uncontested preflop steals (Hero opens and blinds fold): include players who posted blinds
+  if (keyVillainSeats.length === 0) {
+    keyVillainSeats = villainHands
+      .filter(v => completedState.players[v.seatIndex].totalHandBet > 0)
+      .map(v => v.seatIndex);
+  }
+  if (keyVillainSeats.length === 0) {
+    keyVillainSeats = villainHands
+      .filter(v => v.activeAtHeroLastDecision)
+      .map(v => v.seatIndex);
+  }
+
+  // Determine hypothetical showdown winner(s) among Hero + keyVillainSeats on fullBoard
+  const contenders: { seatIndex: number; score: number[] }[] = [
+    { seatIndex: 0, score: heroEval.score },
+  ];
+  for (const seat of keyVillainSeats) {
+    const sc = villainEvals.get(seat);
+    if (sc) contenders.push({ seatIndex: seat, score: sc });
+  }
+
+  let bestScore = contenders[0].score;
+  let hypotheticalWinnerSeats = [contenders[0].seatIndex];
+  for (let i = 1; i < contenders.length; i++) {
+    const cmp = compareScores(contenders[i].score, bestScore);
+    if (cmp > 0) {
+      bestScore = contenders[i].score;
+      hypotheticalWinnerSeats = [contenders[i].seatIndex];
+    } else if (cmp === 0) {
+      hypotheticalWinnerSeats.push(contenders[i].seatIndex);
+    }
+  }
+
+  return {
+    endedEarly: !completedState.reachedShowdown || actualBoardCount < 5,
+    heroFoldedEarly: !hero.isActive,
+    actualBoardCount,
+    undealtBoardCards,
+    fullBoard,
+    heroFinalHandName: heroEval.name,
+    villainHands,
+    keyVillainSeats,
+    hypotheticalWinnerSeats,
+  };
+}
+
+/**
  * Finalizes the current hand into SessionReviewState when `currentStreet === 'complete'`.
  * Idempotent for the same handCount.
  */
@@ -665,6 +837,8 @@ export function finalizeHandReview(
         }))
     : [];
 
+  const rabbitHunt = buildRabbitHuntData(completedState, decisionSnapshots);
+
   const reviewed: ReviewedHand = {
     handCount: completedState.handCount,
     heroPosition: heroPos,
@@ -681,6 +855,7 @@ export function finalizeHandReview(
     heroHandName: hero.handEvaluation?.name,
     winnerSummaries,
     showdownHands,
+    rabbitHunt,
     decisionsEvaluated,
     flags,
     decisionSnapshots,

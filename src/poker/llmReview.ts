@@ -248,6 +248,7 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     `## Multi-Turn Review Protocol`,
     `- You will receive **one Hero decision point per user turn** in strict chronological order (Preflop → Flop → Turn → River), with zero future-street spoilers.`,
     `- Once the flop is dealt, you will be given **model-estimated preflop ranges** for every active opponent (line, % of hands, combos, and shorthand range) along with exact pot odds, clean/dirty outs, and range-weighted equity.`,
+    `- On the **Final Wrap-Up turn**, you will receive the outcome and showdown — or, if the hand ended early before showdown (e.g., Hero or Villain folded), the **rabbit-hunted runout to the river and unshown villain hole cards**. Treat the Wrap-Up as a strategic, forward-looking review: evaluate leaks and mistakes, lay out how the hand should have been approached street-by-street (including the proactive game plan going into the $8 turn and river), and use any rabbit-hunted runout/villain cards for concrete "what-if" analysis while separating sound +EV strategy from hindsight bias.`,
     `- Stay strictly focused on **strong +EV Fixed-Limit Hold'em strategy** (NOT No-Limit Hold'em instincts!):`,
     `  - Express pot sizes and pot odds in **SB (flop/preflop)** and **BB (turn/river)**.`,
     `  - Weigh immediate pot odds, implied vs. reverse-implied odds, clean vs. dirty outs, domination risk, multi-way equity realization, protection vs. pot equity, free-card raises, waiting for the $8 turn vs. raising the $4 flop, thin value betting, and bluff-catching math in large Limit pots.`,
@@ -437,9 +438,27 @@ export function buildDecisionTurnPrompt(params: {
   return lines.join('\n');
 }
 
+function formatRabbitRunoutStreets(
+  actualBoardCount: number,
+  fullBoard: ReviewedHand['finalBoard']
+): string {
+  const parts: string[] = [];
+  if (actualBoardCount === 0 && fullBoard.length >= 3) {
+    parts.push(`Flop: **${fullBoard.slice(0, 3).map(cardToString).join(' ')}**`);
+  }
+  if (actualBoardCount < 4 && fullBoard.length >= 4) {
+    parts.push(`Turn: **${cardToString(fullBoard[3])}**`);
+  }
+  if (actualBoardCount < 5 && fullBoard.length >= 5) {
+    parts.push(`River: **${cardToString(fullBoard[4])}**`);
+  }
+  return parts.join(' · ');
+}
+
 /**
  * Generates the final wrap-up turn after Hero's last decision, revealing the rest
- * of the runout, showdown hands, and final result for holistic takeaways.
+ * of the runout, showdown hands (or rabbit-hunted runout + villain cards if the
+ * hand ended early), and final result for holistic & "what-if" takeaways.
  */
 export function buildFinalWrapUpPrompt(
   hand: ReviewedHand,
@@ -463,7 +482,9 @@ export function buildFinalWrapUpPrompt(
   lines.push(`### Hand #${hand.handCount} Final Outcome & Wrap-Up`);
 
   if (hand.finalBoard.length > 0) {
-    lines.push(`- **Final Board**: **${hand.finalBoard.map(cardToString).join(' ')}**`);
+    lines.push(`- **Final Board Dealt**: **${hand.finalBoard.map(cardToString).join(' ')}**`);
+  } else {
+    lines.push(`- **Final Board Dealt**: *None (hand ended preflop)*`);
   }
   lines.push(
     `- **Final Pot**: $${hand.finalPot.toFixed(2)} (Rake: $${hand.rake.toFixed(2)}) | **Hero Net**: ${hand.heroNet >= 0 ? '+' : '-'}$${Math.abs(hand.heroNet).toFixed(2)}`
@@ -489,10 +510,91 @@ export function buildFinalWrapUpPrompt(
     lines.push(`- **Winner**: ${hand.winnerSummaries.join(' | ')}`);
   }
 
+  const rh = hand.rabbitHunt;
+  const hasEarlyRabbitData = Boolean(rh && rh.endedEarly);
+  const hasHeroFoldedShowdownWhatIf = Boolean(rh && hand.reachedShowdown && rh.heroFoldedEarly);
+
+  if (hasEarlyRabbitData && rh) {
+    const keySet = new Set(rh.keyVillainSeats);
+    const keyVillains = rh.villainHands.filter(v => keySet.has(v.seatIndex));
+    const hypoWinSet = new Set(rh.hypotheticalWinnerSeats);
+
+    lines.push('');
+    lines.push('**Rabbit-Hunt Runout & Unshown Villain Cards (What-If Data — Hand Ended Early):**');
+
+    if (rh.undealtBoardCards.length > 0) {
+      const streetRunout = formatRabbitRunoutStreets(rh.actualBoardCount, rh.fullBoard);
+      lines.push(`- **Rabbit-Hunted Remaining Streets**: ${streetRunout}`);
+      lines.push(`- **Full 5-Card Rabbit Board**: **${rh.fullBoard.map(cardToString).join(' ')}**`);
+    } else {
+      lines.push(`- **Board**: All 5 community cards were already dealt; villain hole cards were unshown because the hand ended before showdown.`);
+    }
+
+    const heroHypoTag = hypoWinSet.has(0)
+      ? hypoWinSet.size > 1
+        ? ' *(would tie for hypothetical river showdown)*'
+        : ' *(would win hypothetical river showdown)*'
+      : '';
+    lines.push(
+      `- **Hero (${hand.heroPosition})**: **${hand.heroCards.map(cardToString).join(' ')}** — ${rh.heroFinalHandName}${heroHypoTag}`
+    );
+
+    for (const v of keyVillains) {
+      const statusTag = v.isActualWinner
+        ? 'actual winner — uncontested'
+        : v.foldedOnStreet
+          ? `folded ${v.foldedOnStreet}`
+          : 'active at end';
+      const vsHeroLabel =
+        v.vsHeroOnFullBoard === 'beats'
+          ? 'beats Hero'
+          : v.vsHeroOnFullBoard === 'ties'
+            ? 'ties Hero'
+            : 'loses to Hero';
+      const hypoTag = hypoWinSet.has(v.seatIndex)
+        ? hypoWinSet.size > 1
+          ? ' · *ties hypothetical showdown*'
+          : ' · *wins hypothetical showdown*'
+        : '';
+      lines.push(
+        `- **${v.playerName} (${v.position})**: **${v.holeCards.map(cardToString).join(' ')}** — ${v.handNameOnFullBoard} *(${statusTag}; ${vsHeroLabel} on full board${hypoTag})*`
+      );
+    }
+  } else if (hasHeroFoldedShowdownWhatIf && rh) {
+    const hypoWinSet = new Set(rh.hypotheticalWinnerSeats);
+    const showdownSeats = new Set(hand.showdownHands.map(sh => sh.seatIndex));
+    const extraFoldedVillains = rh.villainHands.filter(
+      v => rh.keyVillainSeats.includes(v.seatIndex) && !showdownSeats.has(v.seatIndex)
+    );
+
+    lines.push('');
+    lines.push('**What-If Context (Hero Folded Before Showdown):**');
+    lines.push(
+      `- **Hero (${hand.heroPosition})** holding **${hand.heroCards.map(cardToString).join(' ')}** would have finished with **${rh.heroFinalHandName}**${
+        hypoWinSet.has(0)
+          ? hypoWinSet.size > 1
+            ? ' *(would have tied the showdown winner)*'
+            : ' *(would have beaten the showdown field)*'
+          : ' *(would have lost at showdown)*'
+      }.`
+    );
+    for (const v of extraFoldedVillains) {
+      lines.push(
+        `- **${v.playerName} (${v.position})** *(folded ${v.foldedOnStreet ?? 'early'})*: **${v.holeCards.map(cardToString).join(' ')}** — ${v.handNameOnFullBoard}`
+      );
+    }
+  }
+
   lines.push('');
-  lines.push(
-    '**Task (Final Coaching Wrap-Up)**: In ~140–200 words, avoid results-oriented bias while summarizing: (1) Hero\'s strongest decision this hand, (2) the biggest EV leak or closest inflection point across all streets, and (3) what any revealed showdown hands tell us about updating our reads on these opponents.'
-  );
+  if (hasEarlyRabbitData || hasHeroFoldedShowdownWhatIf) {
+    lines.push(
+      '**Task (Final Strategic Wrap-Up & What-If Plan)**: In ~220–300 words, strictly avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across the hand; (2) **Optimal Approach & Forward-Looking Turn/River Plan (What-If)** — how Hero should have approached the hand strategically and what the proactive game plan should have been going into the $8 turn and river (value vs. pot control, handling aggression, and adjusting to improving vs. blank/scare cards), grounded in a concrete "what-if" walkthrough using the rabbit-hunted runout and revealed villain card(s) while clearly separating sound +EV planning from hindsight outcome; and (3) **Opponent Read Updates** — what the revealed villain holding(s) tell us about updating our reads and exploiting these opponents going forward.'
+    );
+  } else {
+    lines.push(
+      '**Task (Final Strategic Wrap-Up)**: In ~190–260 words, avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across all streets; (2) **Optimal Approach & Forward-Looking Turn/River Plan** — how Hero should have approached the hand as a cohesive line and what the proactive strategy should have been going into the $8 turn and river (thin value vs. bluff-catching, pot control, handling raises, and adapting to key runout cards); and (3) **Opponent Read Updates** — what any revealed showdown hands tell us about updating our reads and future adjustments against these opponents.'
+    );
+  }
 
   return lines.join('\n');
 }
