@@ -19,6 +19,8 @@ interface TrainingSidebarProps {
   heroStats: HeroSessionStats;
   reviewState: SessionReviewState;
   savedLLMReviews: Record<string, SavedLLMReview>;
+  totalDbHands: number;
+  onOpenHandDb: () => void;
   onToggleBookmark: (handCount: number) => void;
   onOpenAIReview: (hand: ReviewedHand) => void;
 }
@@ -33,6 +35,8 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
   heroStats,
   reviewState,
   savedLLMReviews,
+  totalDbHands,
+  onOpenHandDb,
   onToggleBookmark,
   onOpenAIReview,
 }) => {
@@ -96,7 +100,11 @@ export const TrainingSidebar: React.FC<TrainingSidebarProps> = ({
             onOpenAIReview={onOpenAIReview}
           />
         ) : (
-          <HandHistory logs={gameState.handHistory} />
+          <HandHistory
+            logs={gameState.handHistory}
+            totalDbHands={totalDbHands}
+            onOpenHandDb={onOpenHandDb}
+          />
         )}
       </div>
     </div>

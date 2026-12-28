@@ -1,11 +1,13 @@
 import type React from 'react';
 import { useEffect, useRef } from 'react';
-import { ScrollText } from 'lucide-react';
+import { Database, ScrollText } from 'lucide-react';
 import type { Suit } from '../poker/deck';
 import { SuitIcon } from './PlayingCard';
 
 interface HandHistoryProps {
   logs: string[];
+  totalDbHands: number;
+  onOpenHandDb: () => void;
 }
 
 const SUIT_CHAR_MAP: Record<string, Suit> = {
@@ -35,7 +37,11 @@ function renderFormattedLogLine(line: string): React.ReactNode {
   });
 }
 
-export const HandHistory: React.FC<HandHistoryProps> = ({ logs }) => {
+export const HandHistory: React.FC<HandHistoryProps> = ({
+  logs,
+  totalDbHands,
+  onOpenHandDb,
+}) => {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -54,9 +60,20 @@ export const HandHistory: React.FC<HandHistoryProps> = ({ logs }) => {
 
   return (
     <div className="hand-history-container">
-      <div className="sidebar-title">
-        <ScrollText size={18} style={{ color: 'var(--accent-cyan)' }} />
-        <span>Hand History Log</span>
+      <div className="sidebar-title" style={{ justifyContent: 'space-between' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+          <ScrollText size={18} style={{ color: 'var(--accent-cyan)' }} />
+          <span>Hand History Log</span>
+        </span>
+        <button
+          type="button"
+          className="instinct-toggle-btn is-hidden"
+          onClick={onOpenHandDb}
+          title="Open local SQLite Hand History Database"
+        >
+          <Database size={12} />
+          <span>All DB ({totalDbHands})</span>
+        </button>
       </div>
       <div className="log-scroll" ref={scrollRef}>
         {logs.map((log, idx) => (

@@ -1,12 +1,13 @@
 import type React from 'react';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Coins, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Coins, Database, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { PokerTable } from './components/PokerTable';
 import { TrainingSidebar } from './components/TrainingSidebar';
 import { StatsPanel } from './components/StatsPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { LLMHandReviewModal } from './components/LLMHandReviewModal';
+import { HandHistoryDatabaseModal } from './components/HandHistoryDatabaseModal';
 
 import {
   createInitialState,
@@ -46,6 +47,13 @@ import {
   fetchSavedLLMReviewsFromDisk,
 } from './poker/llmReview';
 import { estimateAllOpponentRanges } from './poker/rangeEstimator';
+import {
+  buildPersistHandPayload,
+  createSessionId,
+  fetchHandsFromDb,
+  saveHandToDb,
+  setHandBookmarkInDb,
+} from './poker/handHistoryDb';
 
 interface SimState {
   gameState: GameState;
@@ -81,9 +89,13 @@ export const App: React.FC = () => {
   const [debugMode, setDebugMode] = useState<boolean>(false);
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
   const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
+  const [showHandDb, setShowHandDb] = useState<boolean>(false);
+  const [sessionId, setSessionId] = useState<string>(() => createSessionId());
+  const [totalDbHands, setTotalDbHands] = useState<number>(0);
   const [savedLLMReviews, setSavedLLMReviews] = useState<Record<string, SavedLLMReview>>(loadSavedLLMReviews);
   // Session-only in-memory OpenRouter API key (never persisted to localStorage)
   const [openRouterSessionKey, setOpenRouterSessionKey] = useState<string>('');
+  const lastSavedDbKeyRef = useRef<string>('');
 
   const handleSaveLLMReview = useCallback((review: SavedLLMReview) => {
     setSavedLLMReviews(prev => {
@@ -114,6 +126,43 @@ export const App: React.FC = () => {
       active = false;
     };
   }, []);
+
+  // Load initial hand count from local SQLite database on startup
+  useEffect(() => {
+    let active = true;
+    fetchHandsFromDb({ pageSize: 1 }).then(res => {
+      if (active && res) {
+        setTotalDbHands(res.totalAllHands);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Automatically persist every completed hand to local SQLite database
+  useEffect(() => {
+    if (gameState.currentStreet !== 'complete' || gameState.handCount === 0) return;
+    const completed = sessionReview.lastCompletedHand;
+    if (!completed || completed.handCount !== gameState.handCount) return;
+
+    const saveKey = `${sessionId}:${completed.handCount}`;
+    if (lastSavedDbKeyRef.current === saveKey) return;
+    lastSavedDbKeyRef.current = saveKey;
+
+    const payload = buildPersistHandPayload({
+      sessionId,
+      gameState,
+      reviewedHand: completed,
+      isAutoHero: autoPlayHero && completed.decisionSnapshots.length === 0,
+    });
+
+    void saveHandToDb(payload).then(res => {
+      if (res) {
+        setTotalDbHands(res.totalAllHands);
+      }
+    });
+  }, [gameState, sessionReview.lastCompletedHand, sessionId, autoPlayHero]);
 
   const handleDeleteLLMReview = useCallback((reviewKey: string) => {
     setSavedLLMReviews(prev => {
@@ -160,11 +209,14 @@ export const App: React.FC = () => {
     []
   );
 
-  // Reset all players' stack sizes to $400 and clear session stats & review
+  // Reset all players' stack sizes to $400 and clear session stats & review (starts a fresh DB session)
   const handleResetChips = useCallback(() => {
+    setSessionId(createSessionId());
+    lastSavedDbKeyRef.current = '';
     setSimState(prev => ({
       gameState: {
         ...prev.gameState,
+        handCount: 0,
         players: prev.gameState.players.map(p => ({ ...p, chips: 400 })),
       },
       sessionMemory: createEmptySessionMemory(),
@@ -172,13 +224,36 @@ export const App: React.FC = () => {
     }));
   }, []);
 
-  // Toggle manual bookmark on a hand in Session Review
-  const handleToggleBookmark = useCallback((handCount: number) => {
-    setSimState(prev => ({
-      ...prev,
-      sessionReview: toggleHandBookmark(prev.sessionReview, handCount),
-    }));
-  }, []);
+  // Toggle manual bookmark on a hand in Session Review (and sync to SQLite if already completed)
+  const handleToggleBookmark = useCallback(
+    (handCount: number) => {
+      setSimState(prev => ({
+        ...prev,
+        sessionReview: toggleHandBookmark(prev.sessionReview, handCount),
+      }));
+      void setHandBookmarkInDb({ sessionId, handNumber: handCount });
+    },
+    [sessionId]
+  );
+
+  // Sync bookmark changes triggered inside the Hand History Database modal back into current session
+  const handleDbBookmarkChanged = useCallback(
+    (handSessionId: string, handNumber: number, isBookmarked: boolean) => {
+      if (handSessionId !== sessionId) return;
+      setSimState(prev => {
+        const currentIsBookmarked =
+          prev.sessionReview.notableHands.some(h => h.handCount === handNumber && h.isBookmarked) ||
+          (prev.sessionReview.lastCompletedHand?.handCount === handNumber &&
+            prev.sessionReview.lastCompletedHand.isBookmarked);
+        if (currentIsBookmarked === isBookmarked) return prev;
+        return {
+          ...prev,
+          sessionReview: toggleHandBookmark(prev.sessionReview, handNumber),
+        };
+      });
+    },
+    [sessionId]
+  );
 
   // Start a new hand
   const handleStartHand = useCallback(() => {
@@ -262,7 +337,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const isComplete = gameState.currentStreet === 'complete';
     if (isComplete) {
-      if (autoNextHand && !reviewingHand) {
+      if (autoNextHand && !reviewingHand && !showHandDb) {
         nextHandTimeoutRef.current = setTimeout(() => {
           handleStartHand();
         }, 2200);
@@ -345,6 +420,7 @@ export const App: React.FC = () => {
     autoFastForwardOnFold,
     historyAwarenessScale,
     reviewingHand,
+    showHandDb,
     commitTransition,
     handleStartHand,
   ]);
@@ -366,6 +442,27 @@ export const App: React.FC = () => {
           <h1>Limit Poker Simulator</h1>
         </div>
         <div className="header-meta" style={{ alignItems: 'center' }}>
+          <button
+            type="button"
+            onClick={() => setShowHandDb(true)}
+            className="btn db-header-btn"
+            style={{
+              width: 'auto',
+              padding: '4px 11px',
+              fontSize: '0.75rem',
+              display: 'flex',
+              flexDirection: 'row',
+              gap: '6px',
+              alignItems: 'center',
+              cursor: 'pointer',
+              minHeight: '28px',
+            }}
+            title="Browse all saved hands across every session (local SQLite database)"
+          >
+            <Database size={14} />
+            <span>Hand DB</span>
+            <span className="db-header-count">{totalDbHands}</span>
+          </button>
           <button
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
             className="btn btn-call"
@@ -446,10 +543,23 @@ export const App: React.FC = () => {
           heroStats={sessionMemory.hero}
           reviewState={sessionReview}
           savedLLMReviews={savedLLMReviews}
+          totalDbHands={totalDbHands}
+          onOpenHandDb={() => setShowHandDb(true)}
           onToggleBookmark={handleToggleBookmark}
           onOpenAIReview={hand => setReviewingHand(hand)}
         />
       </aside>
+
+      {showHandDb && (
+        <HandHistoryDatabaseModal
+          currentSessionId={sessionId}
+          isAiModalOpen={Boolean(reviewingHand)}
+          onOpenAIReview={hand => setReviewingHand(hand)}
+          onBookmarkChanged={handleDbBookmarkChanged}
+          onTotalHandsChanged={setTotalDbHands}
+          onClose={() => setShowHandDb(false)}
+        />
+      )}
 
       {reviewingHand && (
         <LLMHandReviewModal

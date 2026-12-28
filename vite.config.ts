@@ -4,11 +4,23 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import react from '@vitejs/plugin-react';
+import {
+  deleteHandById,
+  exportHands,
+  getHandById,
+  listHands,
+  saveHandRecord,
+  setHandBookmark,
+  updateHandNotes,
+} from './server/handHistoryDb';
+import type { SaveHandInput } from './server/handHistoryDb';
 
-const MAX_BODY_BYTES = 512 * 1024; // 512 KB strict request body cap
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MB strict request body cap
 const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
 const MODEL_SLUG_RE = /^[a-zA-Z0-9._:/-]{2,120}$/;
 const REVIEW_KEY_RE = /^[a-zA-Z0-9_-]{3,120}$/;
+const SESSION_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+const DEFAULT_MODEL_FALLBACK = 'deepseek/deepseek-v4.1-flash-1214';
 const REVIEWS_DIR = path.resolve(process.cwd(), 'data', 'llm-reviews');
 const MAX_UI_REVIEWS_RETURNED = 50;
 
@@ -45,6 +57,7 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
   res.end(JSON.stringify(payload));
 }
 
@@ -59,7 +72,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
       }
       sendJson(res, 200, {
         serverKeyConfigured: Boolean(serverApiKey),
-        defaultModel: defaultModel || 'google/gemini-helium',
+        defaultModel: defaultModel || DEFAULT_MODEL_FALLBACK,
       });
     });
 
@@ -74,7 +87,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
       try {
         const body = (await readJsonBody(req)) as Record<string, unknown>;
         const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
-        const model = rawModel || defaultModel || 'google/gemini-helium';
+        const model = rawModel || defaultModel || DEFAULT_MODEL_FALLBACK;
 
         if (!MODEL_SLUG_RE.test(model)) {
           sendJson(res, 400, { error: 'Invalid OpenRouter model identifier.' });
@@ -265,6 +278,193 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
 
       sendJson(res, 405, { error: 'Method not allowed' });
     });
+
+    // Local SQLite Hand History Database API (GET & POST only, bound to 127.0.0.1)
+    // TODO(security): Local single-user development BFF (127.0.0.1); add authentication,
+    // CSRF protection, and rate limiting before any multi-user or network deployment.
+    middlewares.use('/api/hands', async (req, res, next) => {
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const subpath = parsedUrl.pathname.replace(/\/+$/, '') || '/';
+
+      try {
+        if (subpath === '/' && req.method === 'GET') {
+          const sp = parsedUrl.searchParams;
+          const page = Number.parseInt(sp.get('page') || '1', 10);
+          const pageSize = Number.parseInt(sp.get('pageSize') || '40', 10);
+          const result = listHands({
+            sessionId: sp.get('sessionId') || undefined,
+            position: sp.get('position') || undefined,
+            filter: sp.get('filter') || undefined,
+            search: sp.get('search') || undefined,
+            sortBy: sp.get('sortBy') || undefined,
+            page: Number.isFinite(page) ? page : 1,
+            pageSize: Number.isFinite(pageSize) ? pageSize : 40,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (subpath === '/detail' && req.method === 'GET') {
+          const id = Number.parseInt(parsedUrl.searchParams.get('id') || '', 10);
+          if (!Number.isInteger(id) || id <= 0) {
+            sendJson(res, 400, { error: 'Invalid hand id.' });
+            return;
+          }
+          const detail = getHandById(id);
+          if (!detail) {
+            sendJson(res, 404, { error: 'Hand not found.' });
+            return;
+          }
+          sendJson(res, 200, { hand: detail });
+          return;
+        }
+
+        if (subpath === '/export' && req.method === 'GET') {
+          const sp = parsedUrl.searchParams;
+          const hands = exportHands({
+            sessionId: sp.get('sessionId') || undefined,
+            position: sp.get('position') || undefined,
+            filter: sp.get('filter') || undefined,
+            search: sp.get('search') || undefined,
+            sortBy: sp.get('sortBy') || undefined,
+          });
+          sendJson(res, 200, {
+            exportedAt: new Date().toISOString(),
+            count: hands.length,
+            hands,
+          });
+          return;
+        }
+
+        if (subpath === '/' && req.method === 'POST') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+          const reviewKey = typeof body.reviewKey === 'string' ? body.reviewKey.trim() : '';
+          const handNumber = typeof body.handNumber === 'number' ? Math.trunc(body.handNumber) : 0;
+
+          if (!SESSION_ID_RE.test(sessionId)) {
+            sendJson(res, 400, { error: 'Invalid sessionId.' });
+            return;
+          }
+          if (!REVIEW_KEY_RE.test(reviewKey)) {
+            sendJson(res, 400, { error: 'Invalid reviewKey.' });
+            return;
+          }
+          if (!Number.isInteger(handNumber) || handNumber <= 0) {
+            sendJson(res, 400, { error: 'Invalid handNumber.' });
+            return;
+          }
+          if (!body.reviewedHand || typeof body.reviewedHand !== 'object' || Array.isArray(body.reviewedHand)) {
+            sendJson(res, 400, { error: 'Missing reviewedHand payload.' });
+            return;
+          }
+
+          const input: SaveHandInput = {
+            handUuid: typeof body.handUuid === 'string' && SESSION_ID_RE.test(body.handUuid) ? body.handUuid : undefined,
+            sessionId,
+            handNumber,
+            playedAt: typeof body.playedAt === 'string' ? body.playedAt : undefined,
+            reviewKey,
+            heroPosition: typeof body.heroPosition === 'string' ? body.heroPosition : 'MP1',
+            heroBucket: typeof body.heroBucket === 'string' ? body.heroBucket : 'mid',
+            heroCards: typeof body.heroCards === 'string' ? body.heroCards : '',
+            heroHandKey: typeof body.heroHandKey === 'string' ? body.heroHandKey : '',
+            finalBoard: typeof body.finalBoard === 'string' ? body.finalBoard : '',
+            finalStreet: typeof body.finalStreet === 'string' ? body.finalStreet : 'preflop',
+            finalPot: typeof body.finalPot === 'number' ? body.finalPot : 0,
+            rake: typeof body.rake === 'number' ? body.rake : 0,
+            heroInvested: typeof body.heroInvested === 'number' ? body.heroInvested : 0,
+            heroNet: typeof body.heroNet === 'number' ? body.heroNet : 0,
+            heroWon: Boolean(body.heroWon),
+            heroVpip: Boolean(body.heroVpip),
+            heroPfr: Boolean(body.heroPfr),
+            heroSawFlop: Boolean(body.heroSawFlop),
+            reachedShowdown: Boolean(body.reachedShowdown),
+            heroHandName: typeof body.heroHandName === 'string' ? body.heroHandName : '',
+            isBigPot: Boolean(body.isBigPot),
+            isBookmarked: Boolean(body.isBookmarked),
+            isAutoHero: Boolean(body.isAutoHero),
+            decisionsEvaluated: typeof body.decisionsEvaluated === 'number' ? body.decisionsEvaluated : 0,
+            leaksCount: typeof body.leaksCount === 'number' ? body.leaksCount : 0,
+            hasMajorLeak: Boolean(body.hasMajorLeak),
+            leakCategories: Array.isArray(body.leakCategories)
+              ? body.leakCategories.filter((c): c is string => typeof c === 'string')
+              : [],
+            reviewedHand: body.reviewedHand as Record<string, unknown>,
+            players: Array.isArray(body.players) ? body.players : [],
+            actionLog: Array.isArray(body.actionLog) ? body.actionLog : [],
+            handLogLines: Array.isArray(body.handLogLines)
+              ? body.handLogLines.filter((l): l is string => typeof l === 'string').slice(0, 500)
+              : [],
+          };
+
+          const saved = saveHandRecord(input);
+          sendJson(res, 200, { ok: true, ...saved });
+          return;
+        }
+
+        if (subpath === '/bookmark' && req.method === 'POST') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const id = typeof body.id === 'number' ? Math.trunc(body.id) : undefined;
+          const sessionId = typeof body.sessionId === 'string' && SESSION_ID_RE.test(body.sessionId)
+            ? body.sessionId
+            : undefined;
+          const handNumber = typeof body.handNumber === 'number' ? Math.trunc(body.handNumber) : undefined;
+          const isBookmarked = typeof body.isBookmarked === 'boolean' ? body.isBookmarked : undefined;
+
+          const updated = setHandBookmark({ id, sessionId, handNumber, isBookmarked });
+          if (!updated) {
+            sendJson(res, 404, { error: 'Hand not found.' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...updated });
+          return;
+        }
+
+        if (subpath === '/notes' && req.method === 'POST') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const id = typeof body.id === 'number' ? Math.trunc(body.id) : 0;
+          const notes = typeof body.notes === 'string' ? body.notes : null;
+          const tags = Array.isArray(body.tags)
+            ? body.tags.filter((t): t is string => typeof t === 'string')
+            : undefined;
+
+          if (!Number.isInteger(id) || id <= 0 || notes === null) {
+            sendJson(res, 400, { error: 'Invalid hand id or notes.' });
+            return;
+          }
+          const updated = updateHandNotes({ id, notes, tags });
+          if (!updated) {
+            sendJson(res, 404, { error: 'Hand not found.' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...updated });
+          return;
+        }
+
+        if (subpath === '/delete' && req.method === 'POST') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const id = typeof body.id === 'number' ? Math.trunc(body.id) : 0;
+          if (!Number.isInteger(id) || id <= 0) {
+            sendJson(res, 400, { error: 'Invalid hand id.' });
+            return;
+          }
+          const result = deleteHandById(id);
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (subpath === '/' || subpath === '/detail' || subpath === '/export' || subpath === '/bookmark' || subpath === '/notes' || subpath === '/delete') {
+          sendJson(res, 405, { error: 'Method not allowed' });
+          return;
+        }
+
+        next();
+      } catch (err) {
+        console.error('[hand-history-db] request error:', err instanceof Error ? err.message : 'unknown');
+        sendJson(res, 500, { error: 'Failed to process hand history database request.' });
+      }
+    });
   };
 
   return {
@@ -281,7 +481,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const serverApiKey = (env.OPENROUTER_API_KEY || process.env.OPENROUTER_API_KEY || '').trim();
-  const defaultModel = (env.OPENROUTER_DEFAULT_MODEL || process.env.OPENROUTER_DEFAULT_MODEL || 'google/gemini-helium').trim();
+  const defaultModel = (env.OPENROUTER_DEFAULT_MODEL || process.env.OPENROUTER_DEFAULT_MODEL || DEFAULT_MODEL_FALLBACK).trim();
 
   return {
     plugins: [react(), createOpenRouterProxyPlugin(serverApiKey, defaultModel)],

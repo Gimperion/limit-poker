@@ -62,16 +62,16 @@ export interface OpenRouterChatResponse {
   } | null;
 }
 
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-helium';
+export const DEFAULT_OPENROUTER_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 
 export const OPENROUTER_MODEL_PRESETS: { id: string; label: string }[] = [
-  { id: 'google/gemini-helium', label: 'Gemini Helium (Default)' },
+  { id: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash (Default)' },
+  { id: 'google/gemini-helium', label: 'Gemini Helium' },
   { id: 'openai/gpt-6-luna', label: 'GPT-6 Luna (Cheaper Backup)' },
-  { id: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek V4.1 Flash (Even Cheaper)' },
   { id: 'anthropic/claude-sonnet-5.6', label: 'Claude Sonnet 5.6 (Premium)' },
 ];
 
-const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v2';
+const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v3';
 const REVIEWS_STORAGE_KEY = 'limit_poker_saved_llm_reviews_v1';
 const MAX_SAVED_LLM_REVIEWS = 25;
 
@@ -247,7 +247,7 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     ``,
     `## Multi-Turn Review Protocol`,
     `- You will receive **one Hero decision point per user turn** in strict chronological order (Preflop → Flop → Turn → River), with zero future-street spoilers.`,
-    `- Once the flop is dealt, you will be given **model-estimated preflop ranges** for every active opponent (line, % of hands, combos, and shorthand range) along with exact pot odds, clean/dirty outs, and range-weighted equity.`,
+    `- Once the flop is dealt, you will be given **model-estimated preflop ranges** for every active opponent (line, % of hands, combos, and shorthand range) along with exact pot odds and clean/dirty outs. You are intentionally NOT given a simulated chance-to-win/equity percentage — estimate Hero's hand strength and equity vs. opponents' ranges yourself from the action, ranges, board texture, and outs.`,
     `- On the **Final Wrap-Up turn**, you will receive the outcome and showdown — or, if the hand ended early before showdown (e.g., Hero or Villain folded), the **rabbit-hunted runout to the river and unshown villain hole cards**. Treat the Wrap-Up as a strategic, forward-looking review: evaluate leaks and mistakes, lay out how the hand should have been approached street-by-street (including the proactive game plan going into the $8 turn and river), and use any rabbit-hunted runout/villain cards for concrete "what-if" analysis while separating sound +EV strategy from hindsight bias.`,
     `- Stay strictly focused on **strong +EV Fixed-Limit Hold'em strategy** (NOT No-Limit Hold'em instincts!):`,
     `  - Express pot sizes and pot odds in **SB (flop/preflop)** and **BB (turn/river)**.`,
@@ -256,7 +256,7 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     ``,
     `## Response Format for Each Decision Turn`,
     `Keep each turn crisp, math-forward, and scannable (~170–260 words):`,
-    `1. **Pot Odds & Range Math**: Key numbers (pot in SB/BB, required equity vs. estimated range equity/outs, how Hero's hand interacts with villains' ranges & board texture).`,
+    `1. **Pot Odds & Range Math**: Key numbers (pot in SB/BB, required equity vs. your estimated hand strength/outs against villains' ranges, and how Hero's hand interacts with the board texture).`,
     `2. **+EV Line Comparison**: Concrete strategic comparison of the available actions (Fold / Check-Call / Bet-Raise) under Fixed-Limit rules.`,
     `3. **Verdict**: Clear grade/recommendation on the highest-+EV play (and critique of Hero's chosen action when provided).`,
   ].join('\n');
@@ -403,16 +403,13 @@ export function buildDecisionTurnPrompt(params: {
   } else if (snapshot.postflopMath) {
     const pf = snapshot.postflopMath;
     lines.push('');
-    lines.push('**Quantitative Spot Context (Range-Weighted Postflop Math):**');
+    lines.push('**Quantitative Spot Context (Postflop Math):**');
     lines.push(
       `- Hand: **${pf.madeLabel}**${pf.drawLabels.length > 0 ? ` + ${pf.drawLabels.join(', ')}` : ''} | Board: ${pf.boardTextureBadges.join(', ')}`
     );
-    lines.push(
-      `- Range-Weighted Equity: **${pf.equity.toFixed(1)}%** (Win ${pf.winPct.toFixed(1)}% / Tie ${pf.tiePct.toFixed(1)}%) vs active opponent ranges`
-    );
     if (snapshot.toCall > 0) {
       lines.push(
-        `- Pot Odds: **${pf.potOddsRatio.toFixed(1)}:1** → Required Equity: **${pf.requiredEquity.toFixed(1)}%** (Raw Equity Edge: ${pf.evEdge >= 0 ? '+' : ''}${pf.evEdge.toFixed(1)}%)`
+        `- Pot Odds: **${pf.potOddsRatio.toFixed(1)}:1** → Required Equity: **${pf.requiredEquity.toFixed(1)}%**`
       );
     }
     if (snapshot.street !== 'river' && (pf.cleanOuts > 0 || pf.dirtyOuts > 0)) {
