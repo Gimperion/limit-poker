@@ -92,6 +92,17 @@ export const AI_PROFILES: AIProfile[] = [
     historyAwareness: 0.40,
     preflopQuirk: 'balanced',
   },
+  {
+    name: 'Fit-or-Fold Frank',
+    style: 'TP',
+    isPositionAware: true,
+    baseChenThreshold: 5.4,
+    raiseChenThreshold: 9.8,
+    randomnessFactor: 0.6,
+    postFlopAggression: 0.18,
+    historyAwareness: 0.40,
+    preflopQuirk: 'balanced',
+  },
 ];
 
 function clamp(val: number, min: number, max: number): number {
@@ -361,6 +372,8 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     raiseThreshold -= 1.9;
   } else if (profile.style === 'STANDARD') {
     raiseThreshold += 0.85;
+  } else if (profile.style === 'TP') {
+    raiseThreshold += 0.6;
   } else if (profile.style === 'NIT') {
     raiseThreshold -= 1.0;
   } else if (profile.style === 'LAG') {
@@ -468,7 +481,16 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   // A caller facing one more small bet is getting at least 4.5:1, and usually 6:1+.
   // Any hand worth limping is worth that call, so folding is a rare lapse, not a strategy.
   if (hasCalledIn && toCall > 0 && toCall <= 4) {
-    pContinue = Math.max(pContinue, profile.style === 'NIT' ? 0.95 : profile.style === 'TAG' ? 0.97 : 0.985);
+    pContinue = Math.max(
+      pContinue,
+      profile.style === 'NIT'
+        ? 0.95
+        : profile.style === 'TP'
+          ? 0.96
+          : profile.style === 'TAG'
+            ? 0.97
+            : 0.985
+    );
   }
 
   // Nobody folds JJ+ or AK to normal preflop action (only a nit might, facing a cap).
@@ -478,9 +500,11 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     pContinue = Math.max(pContinue, profile.style === 'NIT' && raisesCount >= 3 ? 0.9 : 0.995);
   }
 
-  // Calling stations (LP) rarely raise preflop except true premiums
+  // Passive archetypes rarely raise preflop except true premiums
   if (profile.style === 'LP' && rawChen < 12) {
     pRaiseRaw *= 0.20;
+  } else if (profile.style === 'TP' && rawChen < 11) {
+    pRaiseRaw *= 0.35;
   }
 
   // =========================================================================
@@ -501,15 +525,16 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
       } else if (isSecondaryTrap) {
         trapLimpFreq = profile.style === 'NIT' ? 0.04 : 0.08;
       }
-      if (trapLimpFreq > 0 && profile.style !== 'LP') {
+      if (trapLimpFreq > 0 && profile.style !== 'LP' && profile.style !== 'TP') {
         pRaiseRaw *= 1 - trapLimpFreq;
       }
     } else if (raisesCount === 1 && alreadyInvested >= 4) {
       // Phase 2: Action was raised behind our EP limp — spring the 3-bet trap!
+      const isPassive = profile.style === 'LP' || profile.style === 'TP';
       if (isTopMonster) {
-        pRaiseRaw = Math.max(pRaiseRaw, profile.style === 'LP' ? 0.55 : 0.90);
+        pRaiseRaw = Math.max(pRaiseRaw, isPassive ? 0.55 : 0.90);
       } else if (isSecondaryTrap) {
-        pRaiseRaw = Math.max(pRaiseRaw, profile.style === 'LP' ? 0.30 : 0.72);
+        pRaiseRaw = Math.max(pRaiseRaw, isPassive ? 0.30 : 0.72);
       }
     }
   }
@@ -801,6 +826,10 @@ export const AI_NAMES = [
   'Taylor', 'Morgan', 'Chris', 'Pat', 'Terry', 'Robin', 'Casey',
   'Jamie', 'Skyler', 'Jesse', 'Kim', 'Kelly', 'Dana', 'Drew',
   'Ryan', 'Avery', 'Aiden', 'Blair', 'Gale', 'Quinn',
+  'Kenji', 'Mei', 'Wei', 'Linh', 'Hiro', 'Yuki', 'Tuan', 'Priya',
+  'Raj', 'Dev', 'Mateo', 'Sofia', 'Carlos', 'Diego', 'Camila',
+  'Javier', 'Lucia', 'Elena', 'Hector', 'Darius', 'Imani', 'Malik',
+  'Nia', 'Keisha', 'Marcus', 'Kofi', 'Amara', 'Omar', 'Layla', 'Tariq',
 ];
 
 interface StyleRanges {
@@ -812,60 +841,70 @@ interface StyleRanges {
   historyAwareness: { min: number; max: number };
 }
 
-export const STYLE_RANGES: Record<'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT', StyleRanges> = {
+export const STYLE_RANGES: Record<AIProfile['style'], StyleRanges> = {
   STANDARD: {
     isPositionAware: true,
-    baseChenThreshold: { min: 3.0, max: 4.5 },
-    raiseChenThreshold: { min: 6.0, max: 7.5 },
-    randomnessFactor: { min: 0.5, max: 1.5 },
-    postFlopAggression: { min: 0.40, max: 0.60 },
-    historyAwareness: { min: 0.35, max: 0.50 },
+    baseChenThreshold: { min: 2.7, max: 5.0 },
+    raiseChenThreshold: { min: 5.8, max: 8.0 },
+    randomnessFactor: { min: 0.5, max: 1.2 },
+    postFlopAggression: { min: 0.35, max: 0.65 },
+    historyAwareness: { min: 0.30, max: 0.50 },
   },
   TAG: {
     isPositionAware: true,
-    baseChenThreshold: { min: 4.5, max: 5.5 },
-    raiseChenThreshold: { min: 7.5, max: 9.0 },
-    randomnessFactor: { min: 0.5, max: 1.0 },
-    postFlopAggression: { min: 0.70, max: 0.85 },
-    historyAwareness: { min: 0.70, max: 0.95 },
+    baseChenThreshold: { min: 4.2, max: 5.7 },
+    raiseChenThreshold: { min: 7.2, max: 9.0 },
+    randomnessFactor: { min: 0.3, max: 0.8 },
+    postFlopAggression: { min: 0.65, max: 0.88 },
+    historyAwareness: { min: 0.65, max: 0.95 },
+  },
+  TP: {
+    isPositionAware: true,
+    baseChenThreshold: { min: 4.5, max: 6.0 },
+    raiseChenThreshold: { min: 8.8, max: 10.8 },
+    randomnessFactor: { min: 0.4, max: 0.8 },
+    postFlopAggression: { min: 0.10, max: 0.28 },
+    historyAwareness: { min: 0.25, max: 0.55 },
   },
   LP: {
     isPositionAware: false,
-    baseChenThreshold: { min: 2.5, max: 3.5 },
-    raiseChenThreshold: { min: 9.0, max: 11.0 },
-    randomnessFactor: { min: 0.8, max: 1.2 },
-    postFlopAggression: { min: 0.10, max: 0.25 },
-    historyAwareness: { min: 0.05, max: 0.25 },
+    baseChenThreshold: { min: 1.8, max: 3.6 },
+    raiseChenThreshold: { min: 8.8, max: 11.5 },
+    randomnessFactor: { min: 0.5, max: 1.4 },
+    postFlopAggression: { min: 0.08, max: 0.28 },
+    historyAwareness: { min: 0.10, max: 0.25 },
   },
   LAG: {
     isPositionAware: false,
-    baseChenThreshold: { min: 2.5, max: 3.5 },
-    raiseChenThreshold: { min: 5.4, max: 6.4 },
-    randomnessFactor: { min: 1.1, max: 1.6 },
-    postFlopAggression: { min: 0.85, max: 0.95 },
-    historyAwareness: { min: 0.10, max: 0.30 },
+    baseChenThreshold: { min: 2.0, max: 4.0 },
+    raiseChenThreshold: { min: 4.8, max: 6.6 },
+    randomnessFactor: { min: 0.8, max: 1.5 },
+    postFlopAggression: { min: 0.75, max: 0.95 },
+    historyAwareness: { min: 0.20, max: 0.75 },
   },
   NIT: {
     isPositionAware: true,
-    baseChenThreshold: { min: 7.0, max: 8.0 },
-    raiseChenThreshold: { min: 9.0, max: 10.5 },
-    randomnessFactor: { min: 0.3, max: 0.7 },
-    postFlopAggression: { min: 0.30, max: 0.50 },
-    historyAwareness: { min: 0.65, max: 0.85 },
+    baseChenThreshold: { min: 6.8, max: 8.5 },
+    raiseChenThreshold: { min: 8.8, max: 10.8 },
+    randomnessFactor: { min: 0.2, max: 0.6 },
+    postFlopAggression: { min: 0.25, max: 0.55 },
+    historyAwareness: { min: 0.40, max: 0.9 },
   },
 };
 
 export function getRandomAIProfile(name?: string): AIProfile {
   const roll = Math.random() * 100;
-  let style: 'TAG' | 'LAG' | 'LP' | 'STANDARD' | 'NIT';
+  let style: AIProfile['style'];
 
-  if (roll < 44) {
+  if (roll < 40) {
     style = 'STANDARD';
-  } else if (roll < 74) {
+  } else if (roll < 60) {
     style = 'LP';
-  } else if (roll < 90) {
+  } else if (roll < 70) {
+    style = 'TP';
+  } else if (roll < 80) {
     style = 'TAG';
-  } else if (roll < 96) {
+  } else if (roll < 90) {
     style = 'NIT';
   } else {
     style = 'LAG';
@@ -912,7 +951,17 @@ export function getRandomAIProfile(name?: string): AIProfile {
   };
 }
 
-export function getRandomNames(count = 7): string[] {
-  const shuffled = [...AI_NAMES].sort(() => Math.random() - 0.5);
-  return shuffled.slice(0, count);
+export function getRandomNames(count = 7, excludeNames: Iterable<string> = []): string[] {
+  const excluded = new Set(excludeNames);
+  const filtered = AI_NAMES.filter(n => !excluded.has(n));
+  const pool = filtered.length >= count ? [...filtered] : [...AI_NAMES];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, count);
+}
+
+export function getRandomName(excludeNames: Iterable<string> = []): string {
+  return getRandomNames(1, excludeNames)[0];
 }

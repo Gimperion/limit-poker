@@ -3,8 +3,10 @@ import { createDeck, shuffleDeck, cardToString } from './deck';
 import type { HandEvaluation } from './evaluator';
 import { evaluate7CardHand, compareScores } from './evaluator';
 import type { AIProfile } from './ai';
-import { makeAIDecision, getRandomAIProfile, getRandomNames, AI_PROFILES } from './ai';
+import { makeAIDecision, getRandomAIProfile, getRandomName, getRandomNames, AI_PROFILES } from './ai';
 import type { SessionMemory } from './sessionMemory';
+
+export const STARTING_CHIPS = 200;
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown' | 'complete';
 export type BettingStreet = 'preflop' | 'flop' | 'turn' | 'river';
@@ -151,7 +153,7 @@ export function createInitialState(initialBtnIndex?: number): GameState {
       name: 'Hero (You)',
       style: 'Human',
       profile: AI_PROFILES[5], // Fallback standard profile for Hero type safety
-      chips: 400,
+      chips: STARTING_CHIPS,
       holeCards: [],
       isHero: true,
       isActive: false,
@@ -175,7 +177,7 @@ export function createInitialState(initialBtnIndex?: number): GameState {
       name: randomNames[i],
       style: profile.style,
       profile,
-      chips: 400,
+      chips: STARTING_CHIPS,
       holeCards: [],
       isHero: false,
       isActive: false,
@@ -234,9 +236,44 @@ export function startHand(state: GameState): GameState {
   const sbIndex = (btnIndex + 1) % 8;
   const bbIndex = (btnIndex + 2) % 8;
 
-  // Clean up players for the new hand
+  // Clean up players for the new hand:
+  // - Hero rebuys to STARTING_CHIPS if busted
+  // - Busted AI players leave the table and are replaced by a fresh random player with their own style
+  const excludedNames = new Set(state.players.filter(p => !p.isHero).map(p => p.name));
+  const seatChangeLogs: string[] = [];
+
   const players: Player[] = state.players.map((p) => {
-    const chips = p.chips <= 0 ? 400 : p.chips;
+    if (!p.isHero && p.chips <= 0) {
+      const newName = getRandomName(excludedNames);
+      excludedNames.add(newName);
+      const newProfile = getRandomAIProfile(newName);
+      seatChangeLogs.push(
+        `${p.name} busted out and left Seat ${p.id}. ${newName} sits down with $${STARTING_CHIPS}.`
+      );
+      return {
+        ...p,
+        name: newName,
+        style: newProfile.style,
+        profile: newProfile,
+        chips: STARTING_CHIPS,
+        holeCards: [],
+        isActive: true,
+        isAllIn: false,
+        currentStreetBet: 0,
+        totalHandBet: 0,
+        lastAction: '',
+        hasActed: false,
+        showCards: false,
+        handEvaluation: undefined,
+        streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
+        streetActions: { preflop: [], flop: [], turn: [], river: [] },
+      };
+    }
+
+    const chips = p.chips <= 0 ? STARTING_CHIPS : p.chips;
+    if (p.isHero && p.chips <= 0) {
+      seatChangeLogs.push(`${p.name} rebuys for $${STARTING_CHIPS}.`);
+    }
     return {
       ...p,
       chips,
@@ -260,6 +297,9 @@ export function startHand(state: GameState): GameState {
   const actionLog: ActionEvent[] = [];
 
   history.push(`=== Hand #${handCount} ===`);
+  for (const logLine of seatChangeLogs) {
+    history.push(logLine);
+  }
   history.push(`Dealer button is at Seat ${btnIndex} (${players[btnIndex].name})`);
 
   // Post SB ($2)

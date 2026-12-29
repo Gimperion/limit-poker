@@ -1,5 +1,5 @@
 import type { Card } from './deck';
-import type { GameState, PositionBucket, PositionName } from './gameEngine';
+import type { GameState, Player, PositionBucket, PositionName } from './gameEngine';
 import { getSeatPosition, getPositionBucket } from './gameEngine';
 
 export interface ShowdownSummary {
@@ -14,6 +14,7 @@ export interface ShowdownSummary {
 
 export interface PlayerSessionStats {
   playerId: number;
+  playerName?: string;
   handsDealt: number;
   vpipCount: number;
   pfrCount: number;
@@ -60,9 +61,10 @@ export interface PlayerObservedRates {
   wtsd: number;       // 0..1 (went to showdown given saw flop)
 }
 
-function createEmptyPlayerStats(playerId: number): PlayerSessionStats {
+function createEmptyPlayerStats(playerId: number, playerName?: string): PlayerSessionStats {
   return {
     playerId,
+    playerName,
     handsDealt: 0,
     vpipCount: 0,
     pfrCount: 0,
@@ -76,6 +78,34 @@ function createEmptyPlayerStats(playerId: number): PlayerSessionStats {
     wonAtShowdownCount: 0,
     recentShowdowns: [],
   };
+}
+
+/**
+ * Resets per-seat observed stats whenever a busted AI player is replaced by a new
+ * player in that seat, so opponents start with a clean slate against newcomers.
+ */
+export function syncSessionMemoryForTable(
+  memory: SessionMemory,
+  players: Player[]
+): SessionMemory {
+  let changed = false;
+  const nextByPlayer: Record<number, PlayerSessionStats> = { ...memory.byPlayer };
+
+  for (const p of players) {
+    const existing = nextByPlayer[p.id];
+    if (!existing) {
+      nextByPlayer[p.id] = createEmptyPlayerStats(p.id, p.name);
+      changed = true;
+    } else if (existing.playerName && existing.playerName !== p.name) {
+      nextByPlayer[p.id] = createEmptyPlayerStats(p.id, p.name);
+      changed = true;
+    } else if (!existing.playerName) {
+      nextByPlayer[p.id] = { ...existing, playerName: p.name };
+      changed = true;
+    }
+  }
+
+  return changed ? { ...memory, byPlayer: nextByPlayer } : memory;
 }
 
 export function createEmptySessionMemory(playerIds: number[] = [0, 1, 2, 3, 4, 5, 6, 7]): SessionMemory {
@@ -136,7 +166,11 @@ export function recordCompletedHand(memory: SessionMemory, state: GameState): Se
   const heroBucket = getPositionBucket(heroPos);
 
   for (const p of state.players) {
-    const prev = nextByPlayer[p.id] ?? createEmptyPlayerStats(p.id);
+    const existing = nextByPlayer[p.id];
+    const prev =
+      existing && (!existing.playerName || existing.playerName === p.name)
+        ? existing
+        : createEmptyPlayerStats(p.id, p.name);
     const preEvents = preflopEventsBySeat.get(p.id) ?? [];
     const postEvents = postflopEventsBySeat.get(p.id) ?? [];
 
@@ -193,6 +227,7 @@ export function recordCompletedHand(memory: SessionMemory, state: GameState): Se
 
     nextByPlayer[p.id] = {
       ...prev,
+      playerName: p.name,
       handsDealt: prev.handsDealt + 1,
       vpipCount: prev.vpipCount + (didVpip ? 1 : 0),
       pfrCount: prev.pfrCount + (didPfr ? 1 : 0),

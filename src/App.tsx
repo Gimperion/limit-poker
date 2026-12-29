@@ -10,6 +10,7 @@ import { HandHistoryDatabaseModal } from './components/HandHistoryDatabaseModal'
 import { AnalysisDashboard } from './components/analysis/AnalysisDashboard';
 
 import {
+  STARTING_CHIPS,
   createInitialState,
   getRandomButtonIndex,
   getSeatPosition,
@@ -32,6 +33,7 @@ import { makeAIDecision } from './poker/ai';
 import {
   createEmptySessionMemory,
   recordCompletedHand,
+  syncSessionMemoryForTable,
 } from './poker/sessionMemory';
 import type { SessionMemory } from './poker/sessionMemory';
 import {
@@ -86,11 +88,14 @@ const HERO_AUTO_PROFILE = {
 };
 
 export const App: React.FC = () => {
-  const [simState, setSimState] = useState<SimState>(() => ({
-    gameState: createInitialState(),
-    sessionMemory: createEmptySessionMemory(),
-    sessionReview: createEmptySessionReview(),
-  }));
+  const [simState, setSimState] = useState<SimState>(() => {
+    const initialGame = createInitialState();
+    return {
+      gameState: initialGame,
+      sessionMemory: syncSessionMemoryForTable(createEmptySessionMemory(), initialGame.players),
+      sessionReview: createEmptySessionReview(),
+    };
+  });
   const { gameState, sessionMemory, sessionReview } = simState;
 
   const [simSettings, setSimSettings] = useState<SimSettings>(loadSimSettings);
@@ -354,16 +359,18 @@ export const App: React.FC = () => {
     (
       fn: (prev: SimState) => {
         nextGame: GameState;
+        nextMemory?: SessionMemory;
         nextReview?: SessionReviewState;
       }
     ) => {
       setSimState(prev => {
-        const { nextGame, nextReview: customReview } = fn(prev);
+        const { nextGame, nextMemory: customMemory, nextReview: customReview } = fn(prev);
         let nextReview = customReview ?? prev.sessionReview;
+        const baseMemory = customMemory ?? prev.sessionMemory;
         const nextMemory =
           nextGame.currentStreet === 'complete'
-            ? recordCompletedHand(prev.sessionMemory, nextGame)
-            : prev.sessionMemory;
+            ? recordCompletedHand(baseMemory, nextGame)
+            : baseMemory;
         if (nextGame.currentStreet === 'complete') {
           nextReview = finalizeHandReview(nextReview, nextGame);
         }
@@ -377,7 +384,7 @@ export const App: React.FC = () => {
     []
   );
 
-  // Reset all players' stack sizes to $400 and clear session stats & review (starts a fresh DB session with random Hero seat)
+  // Reset all players' stack sizes to $200 and clear session stats & review (starts a fresh DB session with random Hero seat)
   const handleResetChips = useCallback(() => {
     if (nextHandTimeoutRef.current) {
       clearTimeout(nextHandTimeoutRef.current);
@@ -392,24 +399,25 @@ export const App: React.FC = () => {
       const nextSbIndex = (nextBtnIndex + 1) % 8;
       const nextBbIndex = (nextBtnIndex + 2) % 8;
       const heroStartPos = getSeatPosition(0, nextBtnIndex);
+      const resetPlayers = prev.gameState.players.map(p => ({
+        ...p,
+        chips: STARTING_CHIPS,
+        holeCards: [],
+        isActive: false,
+        isAllIn: false,
+        currentStreetBet: 0,
+        totalHandBet: 0,
+        lastAction: '',
+        hasActed: false,
+        showCards: p.isHero,
+        handEvaluation: undefined,
+        streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
+        streetActions: { preflop: [], flop: [], turn: [], river: [] },
+      }));
       return {
         gameState: {
           ...prev.gameState,
-          players: prev.gameState.players.map(p => ({
-            ...p,
-            chips: 400,
-            holeCards: [],
-            isActive: false,
-            isAllIn: false,
-            currentStreetBet: 0,
-            totalHandBet: 0,
-            lastAction: '',
-            hasActed: false,
-            showCards: p.isHero,
-            handEvaluation: undefined,
-            streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
-            streetActions: { preflop: [], flop: [], turn: [], river: [] },
-          })),
+          players: resetPlayers,
           deck: [],
           communityCards: [],
           pot: 0,
@@ -429,10 +437,10 @@ export const App: React.FC = () => {
           sawFlopPlayerIds: [],
           reachedShowdown: false,
           handHistory: [
-            `Stacks & session stats reset. You start at ${heroStartPos}. Press 'Start New Hand' to begin.`,
+            `Stacks & session stats reset ($${STARTING_CHIPS} starting stacks). You start at ${heroStartPos}. Press 'Start New Hand' to begin.`,
           ],
         },
-        sessionMemory: createEmptySessionMemory(),
+        sessionMemory: syncSessionMemoryForTable(createEmptySessionMemory(), resetPlayers),
         sessionReview: createEmptySessionReview(),
       };
     });
@@ -478,16 +486,17 @@ export const App: React.FC = () => {
     setAutoNextPausedForHand(false);
     setAutoNextCountdown(null);
     commitTransition(prev => {
-      const heroStartChips = prev.gameState.players[0].chips <= 0 ? 400 : prev.gameState.players[0].chips;
+      const heroStartChips = prev.gameState.players[0].chips <= 0 ? STARTING_CHIPS : prev.gameState.players[0].chips;
       const heroImageBeforeHand = buildHeroImageSnapshot(prev.sessionMemory.byPlayer[0]);
       const nextGame = startHand(prev.gameState);
+      const nextMemory = syncSessionMemoryForTable(prev.sessionMemory, nextGame.players);
       const nextReview = startPendingHandReview(
         prev.sessionReview,
         nextGame.handCount,
         heroStartChips,
         heroImageBeforeHand
       );
-      return { nextGame, nextReview };
+      return { nextGame, nextMemory, nextReview };
     });
   }, [commitTransition]);
 
@@ -846,7 +855,7 @@ export const App: React.FC = () => {
           heroStats={sessionMemory.hero}
           heroTargets={heroTargets}
           heroChips={gameState.players[0].chips}
-          startingChips={400}
+          startingChips={STARTING_CHIPS}
           players={gameState.players}
           speed={speed}
           setSpeed={setSpeed}

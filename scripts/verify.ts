@@ -3,6 +3,7 @@ import { createDeck, shuffleDeck } from '../src/poker/deck.ts';
 import { evaluate7CardHand, evaluate7CardFast, compareScores } from '../src/poker/evaluator.ts';
 import { analyzePostFlopHand } from '../src/poker/handAnalysis.ts';
 import {
+  STARTING_CHIPS,
   createInitialState,
   startHand,
   fastForwardHand,
@@ -12,8 +13,9 @@ import {
   createEmptySessionMemory,
   recordCompletedHand,
   getPlayerObservedRates,
+  syncSessionMemoryForTable,
 } from '../src/poker/sessionMemory.ts';
-import { AI_PROFILES, getPreflopActionProbabilities } from '../src/poker/ai.ts';
+import { AI_NAMES, AI_PROFILES, getPreflopActionProbabilities, getRandomAIProfile } from '../src/poker/ai.ts';
 import type { AIProfile } from '../src/poker/ai.ts';
 import { decidePostflop, evaluatePostflopSpot } from '../src/poker/postflopAI.ts';
 import type { PostflopSpot } from '../src/poker/postflopAI.ts';
@@ -275,10 +277,10 @@ function testFullSimulation(): void {
   const numHands = 2000;
   let state = createInitialState();
 
-  // Seat all 5 archetypes cleanly (fixing old out-of-bounds AI_PROFILES[6] bug!)
+  // Seat all 6 archetypes cleanly (TAG, STANDARD, TP, LP, LAG, NIT)
   const archetypeRoster = [
     AI_PROFILES[0], // Seat 0 (sim hero as TAG)
-    AI_PROFILES[0], // Seat 1 TAG
+    AI_PROFILES[6], // Seat 1 TP (Tight-Passive / Weak-Tight)
     AI_PROFILES[5], // Seat 2 STANDARD
     AI_PROFILES[5], // Seat 3 STANDARD
     AI_PROFILES[2], // Seat 4 LP (Calling Station)
@@ -293,12 +295,17 @@ function testFullSimulation(): void {
     style: archetypeRoster[idx].style,
   }));
 
-  let memory = createEmptySessionMemory();
+  let memory = syncSessionMemoryForTable(createEmptySessionMemory(), state.players);
   let totalFlopPlayers = 0;
   let flopsDealt = 0;
   let epLimpReraises = 0;
 
   for (let h = 0; h < numHands; h++) {
+    // Keep the fixed benchmark seats topped up so archetype measurements stay isolated
+    state = {
+      ...state,
+      players: state.players.map(p => (p.chips <= 0 ? { ...p, chips: STARTING_CHIPS } : p)),
+    };
     state = startHand(state);
     state = fastForwardHand(state, 1.0, memory);
     assert(state.currentStreet === 'complete', `Hand #${h + 1} failed to complete!`);
@@ -357,11 +364,15 @@ function testFullSimulation(): void {
 
   const nit = byStyle.get('NIT')!;
   const tag = byStyle.get('TAG')!;
+  const tp = byStyle.get('TP')!;
   const lp = byStyle.get('LP')!;
   const lag = byStyle.get('LAG')!;
 
   assert(nit.vpip / nit.count < tag.vpip / tag.count, 'NIT should be tighter than TAG');
   assert(tag.vpip / tag.count < lp.vpip / lp.count, 'TAG should be tighter than LP');
+  assert(tp.vpip / tp.count < lp.vpip / lp.count, 'TP should be tighter than LP');
+  assert(tp.af / tp.count < tag.af / tag.count, 'TP should be more passive than TAG');
+  assert(tp.pfr / tp.count < tag.pfr / tag.count, 'TP should raise preflop less than TAG');
   assert(lp.af / lp.count < tag.af / tag.count, 'LP Calling Station should have lower AF than TAG');
   assert(lp.wtsd / lp.count > tag.wtsd / tag.count, 'LP Calling Station should have higher WTSD than TAG');
   assert(lag.pfr / lag.count > tag.pfr / tag.count, 'LAG should have higher PFR than TAG');
@@ -538,7 +549,7 @@ function testLoosePreflopAndReview(): void {
     recentShowdowns: [],
   });
   let llmRev = createEmptySessionReview();
-  llmRev = startPendingHandReview(llmRev, llmSt.handCount, 400, mockHeroImage);
+  llmRev = startPendingHandReview(llmRev, llmSt.handCount, STARTING_CHIPS, mockHeroImage);
   llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap1, snap1!.actionLogIndexAtDecision);
   llmRev = recordHeroDecisionSnapshot(llmRev, llmSt, snap2, llmSt.actionLog.length);
   llmSt.players[0].isActive = false;
@@ -738,6 +749,79 @@ function testBotRationality(): void {
   console.log(`[PASS] Bot rationality: no limp-folds, sane turn/river decisions, betting narrows ranges (${(noInfo * 100).toFixed(0)}% -> ${(facingBet * 100).toFixed(0)}% equity).`);
 }
 
+// =========================================================================
+// 9. Roster Diversity, $200 Starting Stacks, 6 Archetypes & Bust Replacement
+// =========================================================================
+function testRosterStacksAndBustReplacement(): void {
+  // 9a. Unique multicultural name pool roughly doubled from original 28
+  const uniqueNames = new Set(AI_NAMES);
+  assert(AI_NAMES.length >= 54, `Expected >= 54 AI names, got ${AI_NAMES.length}`);
+  assert(uniqueNames.size === AI_NAMES.length, 'AI_NAMES must not contain duplicates');
+
+  // 9b. Starting stack is $200 for Hero and all AI seats
+  assert(STARTING_CHIPS === 200, `Expected STARTING_CHIPS === 200, got ${STARTING_CHIPS}`);
+  const initState = createInitialState(0);
+  for (const p of initState.players) {
+    assert(p.chips === 200, `Expected initial stack $200 for seat ${p.id}, got $${p.chips}`);
+  }
+  const initialAiNames = new Set(initState.players.slice(1).map(p => p.name));
+  assert(initialAiNames.size === 7, 'Initial 7 AI seats must have 7 unique names');
+
+  // 9c. getRandomAIProfile generates all 6 archetypes including TP
+  const seenStyles = new Set<string>();
+  for (let i = 0; i < 600; i++) {
+    seenStyles.add(getRandomAIProfile(`P${i}`).style);
+  }
+  for (const st of ['STANDARD', 'LP', 'TP', 'TAG', 'NIT', 'LAG']) {
+    assert(seenStyles.has(st), `Expected getRandomAIProfile to generate style ${st}`);
+  }
+
+  // 9d. Busted AI players are removed & replaced by a new player ($200 + fresh stats); Hero rebuys
+  let st = createInitialState(0);
+  let mem = syncSessionMemoryForTable(createEmptySessionMemory(), st.players);
+  st = startHand(st);
+  st.players[0].isActive = false;
+  st = fastForwardHand(st, 1.0, mem);
+  mem = recordCompletedHand(mem, st);
+
+  const bustedSeat1Before = st.players[1].name;
+  const bustedSeat4Before = st.players[4].name;
+  const survivingSeat2Before = st.players[2].name;
+  assert(mem.byPlayer[1].handsDealt === 1 && mem.byPlayer[2].handsDealt === 1, 'Expected 1 hand recorded before bust');
+
+  // Bust Hero (seat 0) and two AI seats (seats 1 and 4)
+  st = {
+    ...st,
+    players: st.players.map(p =>
+      p.id === 0 || p.id === 1 || p.id === 4 ? { ...p, chips: 0 } : p
+    ),
+  };
+
+  const nextHand = startHand(st);
+  const syncedMem = syncSessionMemoryForTable(mem, nextHand.players);
+
+  assert(nextHand.players[0].name === 'Hero (You)', 'Hero should not be replaced on bust');
+  assert(nextHand.players[0].chips <= 200 && nextHand.players[0].chips >= 196, 'Hero should rebuy to $200 before blinds');
+
+  assert(nextHand.players[1].name !== bustedSeat1Before, 'Busted seat 1 should get a new player name');
+  assert(nextHand.players[4].name !== bustedSeat4Before, 'Busted seat 4 should get a new player name');
+  assert(nextHand.players[2].name === survivingSeat2Before, 'Non-busted seat 2 should stay at table');
+
+  const postNames = new Set(nextHand.players.slice(1).map(p => p.name));
+  assert(postNames.size === 7, 'All 7 AI seats must still have unique names after replacements');
+
+  // Newcomers should have $200 minus any blind posted on this hand, and wiped session memory
+  assert(nextHand.players[1].chips + nextHand.players[1].totalHandBet === 200, 'Replacement seat 1 should sit with $200');
+  assert(nextHand.players[4].chips + nextHand.players[4].totalHandBet === 200, 'Replacement seat 4 should sit with $200');
+  assert(syncedMem.byPlayer[1].handsDealt === 0, 'Replacement seat 1 session memory must be reset');
+  assert(syncedMem.byPlayer[4].handsDealt === 0, 'Replacement seat 4 session memory must be reset');
+  assert(syncedMem.byPlayer[2].handsDealt === 1, 'Surviving seat 2 session memory must be preserved');
+
+  console.log(
+    `[PASS] Roster (${AI_NAMES.length} names), $200 starting stacks, 6 styles (incl. TP), and busted-player replacement + memory reset verified.`
+  );
+}
+
 testFastEvaluator();
 testHandAnalysis();
 testPreflopModel();
@@ -746,3 +830,4 @@ testFullSimulation();
 testLoosePreflopAndReview();
 testRandomStartAndSettings();
 testBotRationality();
+testRosterStacksAndBustReplacement();

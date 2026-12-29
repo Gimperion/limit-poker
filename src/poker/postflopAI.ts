@@ -587,7 +587,7 @@ const TEMPERAMENTS: Record<AIProfile['style'], Temperament> = {
   STANDARD: { callBias: 0.3, bluffFrequency: 0.15, checkToRaiser: 0.7, slowplay: 0.25 },
   NIT: { callBias: -0.1, bluffFrequency: 0.07, checkToRaiser: 0.8, slowplay: 0.15 },
   LP: { callBias: 0.5, bluffFrequency: 0.04, checkToRaiser: 0.4, slowplay: 0.3 },
-  TP: { callBias: 0.1, bluffFrequency: 0.05, checkToRaiser: 0.8, slowplay: 0.3 },
+  TP: { callBias: -0.10, bluffFrequency: 0.03, checkToRaiser: 0.9, slowplay: 0.3 },
 };
 
 export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
@@ -614,8 +614,15 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   }
   // Raising opens us up to a re-raise and folds out worse hands, so close raises are just calls,
   // and a raising war is only for hands near the top of the deck.
+  const isCheckRaiseSpot =
+    toCall > 0 && spot.players[spot.seatIndex].streetActions[street].includes('check');
   if (toCall > 0) {
     aggressive -= 0.25 * streetScale;
+    if (isCheckRaiseSpot) {
+      // Live low-stakes players usually check-call after checking unless they have a clear edge.
+      const crReluctance = 0.12 + (1 - profile.postFlopAggression) * 0.18;
+      aggressive -= crReluctance * streetScale;
+    }
     if (ev.handPercentile < 0.97) aggressive -= 0.5 * (spot.raisesCount - 1);
   }
 
@@ -626,8 +633,13 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
     let frequency = ev.drawKind === 2
       ? 0.25 + profile.postFlopAggression * 0.65
       : mood.bluffFrequency / Math.pow(2, opponents.length - 1);
-    if (toCall > 0) frequency *= ev.drawKind === 2 ? 0.5 : 0.2;
-    else if (isAggressor && street === 'flop') frequency *= 2;
+    if (toCall > 0) {
+      frequency *= ev.drawKind === 2
+        ? (isCheckRaiseSpot ? 0.35 : 0.5)
+        : (isCheckRaiseSpot ? 0.14 : 0.2);
+    } else if (isAggressor && street === 'flop') {
+      frequency *= 2;
+    }
     if (Math.random() >= frequency) aggressive = -Infinity;
   }
 
