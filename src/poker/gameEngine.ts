@@ -7,6 +7,8 @@ import { makeAIDecision, getRandomAIProfile, getRandomName, getRandomNames, AI_P
 import type { SessionMemory } from './sessionMemory';
 
 export const STARTING_CHIPS = 200;
+export const TILT_DURATION_HANDS = 8; // 1 full round on an 8-handed table
+export const TILT_MIN_LOSS = 28;      // > $28 (3.5 BB) net loss to be eligible for tilt
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river' | 'showdown' | 'complete';
 export type BettingStreet = 'preflop' | 'flop' | 'turn' | 'river';
@@ -48,6 +50,7 @@ export interface Player {
   hasActed: boolean;        // Has taken an action in the current betting round
   showCards: boolean;       // Display cards in UI (true for Hero, or at Showdown)
   handEvaluation?: HandEvaluation;
+  tiltHandsRemaining?: number; // Hands left on temporary tilt (linearly decays over TILT_DURATION_HANDS)
   streetBets: {
     preflop: number;
     flop: number;
@@ -163,6 +166,7 @@ export function createInitialState(initialBtnIndex?: number): GameState {
       lastAction: '',
       hasActed: false,
       showCards: true,
+      tiltHandsRemaining: 0,
       streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
       streetActions: { preflop: [], flop: [], turn: [], river: [] },
     },
@@ -187,6 +191,7 @@ export function createInitialState(initialBtnIndex?: number): GameState {
       lastAction: '',
       hasActed: false,
       showCards: false,
+      tiltHandsRemaining: 0,
       streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
       streetActions: { preflop: [], flop: [], turn: [], river: [] },
     });
@@ -265,6 +270,7 @@ export function startHand(state: GameState): GameState {
         hasActed: false,
         showCards: false,
         handEvaluation: undefined,
+        tiltHandsRemaining: 0,
         streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
         streetActions: { preflop: [], flop: [], turn: [], river: [] },
       };
@@ -781,6 +787,45 @@ export function calculateRake(pot: number, sawFlop: boolean): number {
   return Math.min(Math.floor(pot / RAKE_INCREMENT), RAKE_CAP);
 }
 
+function getTiltTriggerChance(netLoss: number, lostAtShowdown: boolean): number {
+  if (netLoss <= TILT_MIN_LOSS) return 0;
+  // Scales linearly from 15% just above $28 up to 70% at $64+
+  const base = 0.15 + Math.min(1, (netLoss - TILT_MIN_LOSS) / 36) * 0.55;
+  return Math.min(0.85, lostAtShowdown ? base * 1.25 : base);
+}
+
+function updateTiltAfterHand(
+  players: Player[],
+  winners: number[],
+  reachedShowdown: boolean
+): Player[] {
+  const winnerSet = new Set(winners);
+  return players.map((p, idx) => {
+    if (p.isHero) return p;
+    const prevTilt = p.tiltHandsRemaining ?? 0;
+
+    // Winning a hand immediately snaps the player out of tilt
+    if (winnerSet.has(idx)) {
+      return prevTilt > 0 ? { ...p, tiltHandsRemaining: 0 } : p;
+    }
+
+    // Big net loss can trigger tilt (or reset decay if already tilted)
+    const netLoss = p.totalHandBet;
+    if (p.profile.tiltProne && netLoss > TILT_MIN_LOSS) {
+      const chance = getTiltTriggerChance(netLoss, reachedShowdown && p.isActive);
+      if (Math.random() < chance) {
+        return { ...p, tiltHandsRemaining: TILT_DURATION_HANDS };
+      }
+    }
+
+    // Otherwise decay existing tilt linearly by 1 hand
+    if (prevTilt > 0) {
+      return { ...p, tiltHandsRemaining: prevTilt - 1 };
+    }
+    return p;
+  });
+}
+
 // End hand early because everyone except one folded
 function endHandEarly(state: GameState): GameState {
   const nextState: GameState = {
@@ -809,6 +854,7 @@ function endHandEarly(state: GameState): GameState {
   history.push(`${winner.name} wins $${netPot.toFixed(2)} (uncontested). Rake: $${rakeAmount.toFixed(2)}.`);
 
   nextState.players[winnerIdx] = winner;
+  nextState.players = updateTiltAfterHand(nextState.players, nextState.winners, false);
   nextState.handHistory = history;
   return nextState;
 }
@@ -889,6 +935,7 @@ function runShowdown(state: GameState): GameState {
   nextState.currentStreet = 'complete';
   nextState.activePlayerIndex = -1;
   nextState.reachedShowdown = true;
+  nextState.players = updateTiltAfterHand(nextState.players, nextState.winners, true);
   nextState.handHistory = history;
 
   return nextState;
@@ -915,6 +962,8 @@ export function triggerAIAction(
   const isFlop = state.currentStreet === 'flop';
   const minBetSize = (isPreflop || isFlop) ? 4 : 8;
 
+  const tiltLevel = (activePlayer.tiltHandsRemaining ?? 0) / TILT_DURATION_HANDS;
+
   const decision = makeAIDecision({
     profile: activePlayer.profile,
     holeCards: activePlayer.holeCards,
@@ -932,6 +981,7 @@ export function triggerAIAction(
     preflopAggressorId: state.preflopAggressorId,
     actionLog: state.actionLog,
     sessionMemory,
+    tiltLevel,
   });
 
   return processAction(state, decision);

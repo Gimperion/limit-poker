@@ -149,6 +149,12 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({
                     <span style={{ color: 'var(--text-muted)', fontSize: '0.64rem' }}>
                       {p.profile.style}
                       {p.profile.preflopQuirk && p.profile.preflopQuirk !== 'balanced' ? ` (${p.profile.preflopQuirk})` : ''}
+                      {p.profile.tiltProne ? ' · Tilt-prone' : ''}
+                      {(p.tiltHandsRemaining ?? 0) > 0 && (
+                        <span style={{ color: '#f87171', fontWeight: 600 }}>
+                          {` · Tilted (${p.tiltHandsRemaining}h)`}
+                        </span>
+                      )}
                       {' · '}Mem {Math.round(p.profile.historyAwareness * 100)}%
                     </span>
                   </div>

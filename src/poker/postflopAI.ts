@@ -46,6 +46,8 @@ export interface PostflopSpot {
   preflopAggressorId: number | null;
   /** 0 = plays own cards only, 1+ = fully trusts its reads. */
   awareness: number;
+  /** 0..1 temporary tilt intensity (linearly decays over a full round). */
+  tiltLevel?: number;
   opponents: OpponentRead[];
 }
 
@@ -593,7 +595,19 @@ const TEMPERAMENTS: Record<AIProfile['style'], Temperament> = {
 export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   const ev = evaluatePostflopSpot(spot);
   const { profile, toCall, street, opponents } = spot;
-  const mood = TEMPERAMENTS[profile.style];
+  const tilt = clamp(spot.tiltLevel ?? 0, 0, 1);
+  const baseMood = TEMPERAMENTS[profile.style];
+  const mood: Temperament = tilt > 0
+    ? {
+        callBias: baseMood.callBias + tilt * 0.30,
+        bluffFrequency: clamp(baseMood.bluffFrequency + tilt * 0.35, 0, 0.85),
+        checkToRaiser: baseMood.checkToRaiser * (1 - tilt * 0.65),
+        slowplay: baseMood.slowplay * (1 - tilt * 0.70),
+      }
+    : baseMood;
+  const effectiveAggression = clamp(profile.postFlopAggression + tilt * 0.30, 0, 0.98);
+  const effectiveRandomness = profile.randomnessFactor + tilt * 0.35;
+  const effectiveAwareness = spot.awareness * (1 - tilt * 0.45);
   const streetScale = street === 'flop' ? 0.55 : 1;
   const isAggressor = spot.preflopAggressorId === spot.seatIndex;
   const raiser = spot.preflopAggressorId !== null ? spot.players[spot.preflopAggressorId] : null;
@@ -601,7 +615,7 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
 
   let passive = ev.evPassive;
   // Passive players shy away from close bets, but even they notice when they are way ahead.
-  let nerve = (profile.postFlopAggression - 0.7) * 1.1 * streetScale;
+  let nerve = (effectiveAggression - 0.7) * 1.1 * streetScale;
   if (nerve < 0) nerve *= clamp((0.95 - ev.equityWhenCalled) / 0.45, 0.25, 1);
   let aggressive = ev.evAggressive + nerve;
   // Sticky players still need something to look you up with on the river.
@@ -620,7 +634,7 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
     aggressive -= 0.25 * streetScale;
     if (isCheckRaiseSpot) {
       // Live low-stakes players usually check-call after checking unless they have a clear edge.
-      const crReluctance = 0.12 + (1 - profile.postFlopAggression) * 0.18;
+      const crReluctance = 0.12 + (1 - effectiveAggression) * 0.18;
       aggressive -= crReluctance * streetScale;
     }
     if (ev.handPercentile < 0.97) aggressive -= 0.5 * (spot.raisesCount - 1);
@@ -631,7 +645,7 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   const isBluff = ev.equityWhenCalled < 1 / (opponents.length + 1.6) && ev.handPercentile < 0.8;
   if (isBluff) {
     let frequency = ev.drawKind === 2
-      ? 0.25 + profile.postFlopAggression * 0.65
+      ? 0.25 + effectiveAggression * 0.65
       : mood.bluffFrequency / Math.pow(2, opponents.length - 1);
     if (toCall > 0) {
       frequency *= ev.drawKind === 2
@@ -648,14 +662,14 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
 
   // Imperfect judgment: weaker, wilder players misjudge spots by more. Nobody misreads a monster much.
   const clarity = ev.handPercentile > 0.97 ? 0.35 : 1;
-  const misread = clarity * profile.randomnessFactor * 0.22 * (1.3 - 0.6 * Math.min(1, spot.awareness)) * streetScale;
+  const misread = clarity * effectiveRandomness * 0.22 * (1.3 - 0.6 * Math.min(1, effectiveAwareness)) * streetScale;
   passive += gaussian() * misread;
   aggressive += gaussian() * misread;
 
   // Even a maniac knows a hand that cannot beat a bluff is not a call.
   if (street === 'river' && toCall > 0 && ev.handPercentile < 0.2) passive = -Infinity;
 
-  const temperature = (0.07 + 0.06 * profile.randomnessFactor) * streetScale;
+  const temperature = (0.07 + 0.06 * effectiveRandomness) * streetScale;
   const foldValue = toCall === 0 || (ev.handPercentile > 0.97 && ev.evPassive > 0) ? -Infinity : 0;
   const top = Math.max(foldValue, passive, aggressive);
   const wFold = Math.exp((foldValue - top) / temperature);

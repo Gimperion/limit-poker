@@ -23,6 +23,7 @@ export interface AIProfile {
   postFlopAggression: number; // 0.0 (passive) to 1.0 (very aggressive)
   historyAwareness: number;   // 0.0 (none) to 1.0 (highly aware)
   preflopQuirk?: PreflopQuirk; // Recreational preflop hand-taste distortion (for loose/rec styles)
+  tiltProne?: boolean;        // Can temporarily tilt after a big losing hand
 }
 
 export const AI_PROFILES: AIProfile[] = [
@@ -710,6 +711,7 @@ export function makeAIDecision(params: {
   preflopAggressorId?: number | null;
   actionLog?: ActionEvent[];
   sessionMemory?: SessionMemory;
+  tiltLevel?: number;
 }): 'fold' | 'call' | 'raise' {
   const {
     profile,
@@ -728,12 +730,25 @@ export function makeAIDecision(params: {
     preflopAggressorId = null,
     actionLog,
     sessionMemory,
+    tiltLevel = 0,
   } = params;
+
+  const tilt = clamp(tiltLevel, 0, 1);
 
   // =========================================================================
   // PRE-FLOP DECISION (Model-consistent soft probabilities + memory tweaks)
   // =========================================================================
   if (street === 'preflop') {
+    const preflopProfile: AIProfile = tilt > 0
+      ? {
+          ...profile,
+          baseChenThreshold: Math.max(1.5, profile.baseChenThreshold - tilt * 2.2),
+          raiseChenThreshold: Math.max(4.5, profile.raiseChenThreshold - tilt * 2.6),
+          randomnessFactor: profile.randomnessFactor + tilt * 0.35,
+          historyAwareness: profile.historyAwareness * (1 - tilt * 0.5),
+        }
+      : profile;
+
     const { limpersBefore, playersEnteredBefore } = inferPreflopContextFromState(
       seatIndex,
       players,
@@ -748,7 +763,7 @@ export function makeAIDecision(params: {
     const alreadyInvested = selfPlayer?.streetBets?.preflop ?? 0;
 
     const probs = getPreflopActionProbabilities({
-      profile,
+      profile: preflopProfile,
       holeCards,
       seatIndex,
       btnIndex,
@@ -762,7 +777,7 @@ export function makeAIDecision(params: {
     });
 
     // Subtle cross-hand preflop adaptation for aware players facing a known Nit or Maniac raiser
-    const awareness = (profile.historyAwareness ?? 0.5) * historyAwarenessScale;
+    const awareness = (preflopProfile.historyAwareness ?? 0.5) * historyAwarenessScale;
     if (awareness > 0.35 && sessionMemory && raisesCount >= 1 && preflopAggressorId !== null && preflopAggressorId !== seatIndex) {
       const raiserStats = sessionMemory.byPlayer[preflopAggressorId];
       const rates = getPlayerObservedRates(raiserStats);
@@ -815,6 +830,7 @@ export function makeAIDecision(params: {
     actionLog,
     preflopAggressorId,
     awareness,
+    tiltLevel: tilt,
     opponents: players
       .filter(p => p.isActive && p.id !== seatIndex)
       .map(p => readOpponent(p.id, btnIndex, actionLog, sessionMemory, awareness)),
@@ -938,6 +954,13 @@ export function getRandomAIProfile(name?: string): AIProfile {
     else preflopQuirk = 'connector-gambler';
   }
 
+  let tiltProne = false;
+  if (style === 'TAG' || style === 'NIT') {
+    tiltProne = Math.random() < 0.40;
+  } else if (style === 'STANDARD') {
+    tiltProne = Math.random() < 0.10;
+  }
+
   return {
     name: name || 'AI Player',
     style,
@@ -948,6 +971,7 @@ export function getRandomAIProfile(name?: string): AIProfile {
     postFlopAggression: sample(ranges.postFlopAggression, 2),
     historyAwareness: sample(ranges.historyAwareness, 2),
     preflopQuirk,
+    tiltProne,
   };
 }
 
