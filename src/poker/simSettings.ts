@@ -1,3 +1,7 @@
+export const SIDEBAR_MIN_WIDTH = 192;
+export const SIDEBAR_DEFAULT_WIDTH = 385;
+export const SIDEBAR_MAX_WIDTH = 460;
+
 export interface SimSettings {
   speed: number;
   historyAwarenessScale: number;
@@ -7,6 +11,7 @@ export interface SimSettings {
   autoPlayHero: boolean;
   debugMode: boolean;
   sidebarCollapsed: boolean;
+  sidebarWidth: number;
 }
 
 export const DEFAULT_SIM_SETTINGS: SimSettings = {
@@ -18,6 +23,7 @@ export const DEFAULT_SIM_SETTINGS: SimSettings = {
   autoPlayHero: false,
   debugMode: false,
   sidebarCollapsed: false,
+  sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
 };
 
 const STORAGE_KEY = 'limit_poker_sim_settings_v1';
@@ -56,6 +62,11 @@ export function sanitizeSimSettings(raw: unknown): SimSettings {
       ? snapToStep(clamp(obj.autoNextHandDelayMs, 500, 5000), 500)
       : DEFAULT_SIM_SETTINGS.autoNextHandDelayMs;
 
+  const sidebarWidth =
+    typeof obj.sidebarWidth === 'number' && Number.isFinite(obj.sidebarWidth)
+      ? Math.round(clamp(obj.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH))
+      : DEFAULT_SIM_SETTINGS.sidebarWidth;
+
   return {
     speed,
     historyAwarenessScale,
@@ -80,6 +91,7 @@ export function sanitizeSimSettings(raw: unknown): SimSettings {
       typeof obj.sidebarCollapsed === 'boolean'
         ? obj.sidebarCollapsed
         : DEFAULT_SIM_SETTINGS.sidebarCollapsed,
+    sidebarWidth,
   };
 }
 

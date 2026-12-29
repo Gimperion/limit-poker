@@ -227,7 +227,7 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   const { seatMeta, latestAggressor } = streetActionSummary;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.85rem' }}>
+    <div className="poker-table-layout">
       {/* Flat Stage Wrapper (hosts un-tilted hover range popover cleanly above 3D felt) */}
       <div className="table-stage">
         <div className="table-area">

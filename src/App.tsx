@@ -1,11 +1,10 @@
 import type React from 'react';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Coins, Database, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Coins, Database, Sparkles, ChevronLeft, ChevronRight, SlidersHorizontal } from 'lucide-react';
 
 import { PokerTable } from './components/PokerTable';
 import { TrainingSidebar } from './components/TrainingSidebar';
-import { StatsPanel } from './components/StatsPanel';
-import { SettingsPanel } from './components/SettingsPanel';
+import { MetricsSettingsModal } from './components/MetricsSettingsModal';
 import { LLMHandReviewModal } from './components/LLMHandReviewModal';
 import { HandHistoryDatabaseModal } from './components/HandHistoryDatabaseModal';
 
@@ -21,6 +20,9 @@ import {
 import type { GameState } from './poker/gameEngine';
 import {
   DEFAULT_SIM_SETTINGS,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
   loadSimSettings,
   saveSimSettings,
 } from './poker/simSettings';
@@ -98,6 +100,7 @@ export const App: React.FC = () => {
     autoNextHandDelayMs,
     autoFastForwardOnFold,
     sidebarCollapsed,
+    sidebarWidth,
     historyAwarenessScale,
     debugMode,
   } = simSettings;
@@ -114,6 +117,15 @@ export const App: React.FC = () => {
   );
   const setSidebarCollapsed = useCallback(
     (val: boolean) => updateSimSettings({ sidebarCollapsed: val }),
+    [updateSimSettings]
+  );
+  const setSidebarWidth = useCallback(
+    (val: number) => {
+      const clamped = Math.round(
+        Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, val))
+      );
+      updateSimSettings({ sidebarWidth: clamped });
+    },
     [updateSimSettings]
   );
   const setHistoryAwarenessScale = useCallback(
@@ -153,7 +165,73 @@ export const App: React.FC = () => {
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
   const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
   const [showHandDb, setShowHandDb] = useState<boolean>(false);
+  const [showMetricsSettings, setShowMetricsSettings] = useState<boolean>(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState<boolean>(false);
+  const resizeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [sessionId, setSessionId] = useState<string>(() => createSessionId());
+
+  const handleSidebarResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      resizeDragRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+      setIsResizingSidebar(true);
+    },
+    [sidebarWidth]
+  );
+
+  const handleSidebarResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const step = e.shiftKey ? 32 : 16;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setSidebarWidth(sidebarWidth + step);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSidebarWidth(sidebarWidth - step);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setSidebarWidth(SIDEBAR_MIN_WIDTH);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setSidebarWidth(SIDEBAR_MAX_WIDTH);
+      } else if (e.key === 'Enter' || e.key === ' ' || e.key === '0') {
+        e.preventDefault();
+        setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+      }
+    },
+    [sidebarWidth, setSidebarWidth]
+  );
+
+  useEffect(() => {
+    if (!isResizingSidebar) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      const deltaX = drag.startX - e.clientX;
+      setSidebarWidth(drag.startWidth + deltaX);
+    };
+
+    const handlePointerEnd = () => {
+      resizeDragRef.current = null;
+      setIsResizingSidebar(false);
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
+
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
+    };
+  }, [isResizingSidebar, setSidebarWidth]);
   const [totalDbHands, setTotalDbHands] = useState<number>(0);
   const [savedLLMReviews, setSavedLLMReviews] = useState<Record<string, SavedLLMReview>>(loadSavedLLMReviews);
   // Session-only in-memory OpenRouter API key (never persisted to localStorage)
@@ -601,14 +679,41 @@ export const App: React.FC = () => {
     lastHandForAIReview && savedLLMReviews[getHandReviewKey(lastHandForAIReview)]
   );
 
+  const appContainerStyle = {
+    '--sidebar-width': `${sidebarWidth}px`,
+  } as React.CSSProperties;
+
   return (
-    <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+    <div
+      className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${isResizingSidebar ? 'is-resizing-sidebar' : ''}`}
+      style={appContainerStyle}
+    >
       <header>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Sparkles size={20} style={{ color: 'var(--accent-cyan)' }} />
           <h1>Limit Poker Simulator</h1>
         </div>
         <div className="header-meta" style={{ alignItems: 'center' }}>
+          <button
+            type="button"
+            onClick={() => setShowMetricsSettings(true)}
+            className="btn metrics-header-btn"
+            style={{
+              width: 'auto',
+              padding: '4px 11px',
+              fontSize: '0.75rem',
+              display: 'flex',
+              flexDirection: 'row',
+              gap: '6px',
+              alignItems: 'center',
+              cursor: 'pointer',
+              minHeight: '28px',
+            }}
+            title="Open Hero Session Metrics & Simulation Settings"
+          >
+            <SlidersHorizontal size={14} />
+            <span>Metrics &amp; Settings</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowHandDb(true)}
@@ -631,6 +736,7 @@ export const App: React.FC = () => {
             <span className="db-header-count">{totalDbHands}</span>
           </button>
           <button
+            type="button"
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
             className="btn btn-call"
             style={{
@@ -678,38 +784,25 @@ export const App: React.FC = () => {
           autoNextPausedForHand={autoNextPausedForHand}
           onToggleAutoNextPause={() => setAutoNextPausedForHand(prev => !prev)}
         />
-
-        <div className="panels-grid">
-          <StatsPanel
-            heroStats={sessionMemory.hero}
-            heroTargets={heroTargets}
-            heroChips={gameState.players[0].chips}
-            startingChips={400}
-            players={gameState.players}
-            debugMode={debugMode}
-          />
-          <SettingsPanel
-            speed={speed}
-            setSpeed={setSpeed}
-            autoPlayHero={autoPlayHero}
-            setAutoPlayHero={setAutoPlayHero}
-            autoNextHand={autoNextHand}
-            setAutoNextHand={setAutoNextHand}
-            autoNextHandDelayMs={autoNextHandDelayMs}
-            setAutoNextHandDelayMs={setAutoNextHandDelayMs}
-            autoFastForwardOnFold={autoFastForwardOnFold}
-            setAutoFastForwardOnFold={setAutoFastForwardOnFold}
-            historyAwarenessScale={historyAwarenessScale}
-            setHistoryAwarenessScale={setHistoryAwarenessScale}
-            debugMode={debugMode}
-            setDebugMode={setDebugMode}
-            onResetChips={handleResetChips}
-            onResetSettings={handleResetSettings}
-          />
-        </div>
       </main>
 
       <aside className="sidebar">
+        <div
+          className={`sidebar-resize-handle ${isResizingSidebar ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize training panel"
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          title={`Drag to resize panel (${SIDEBAR_MIN_WIDTH}px–${SIDEBAR_MAX_WIDTH}px) · Double-click to reset`}
+          onPointerDown={handleSidebarResizeStart}
+          onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT_WIDTH)}
+          onKeyDown={handleSidebarResizeKeyDown}
+        >
+          <span className="sidebar-resize-grip" aria-hidden="true" />
+        </div>
         <TrainingSidebar
           gameState={gameState}
           opponentRanges={opponentRanges}
@@ -724,6 +817,33 @@ export const App: React.FC = () => {
           onOpenAIReview={hand => setReviewingHand(hand)}
         />
       </aside>
+
+      {showMetricsSettings && (
+        <MetricsSettingsModal
+          heroStats={sessionMemory.hero}
+          heroTargets={heroTargets}
+          heroChips={gameState.players[0].chips}
+          startingChips={400}
+          players={gameState.players}
+          speed={speed}
+          setSpeed={setSpeed}
+          autoPlayHero={autoPlayHero}
+          setAutoPlayHero={setAutoPlayHero}
+          autoNextHand={autoNextHand}
+          setAutoNextHand={setAutoNextHand}
+          autoNextHandDelayMs={autoNextHandDelayMs}
+          setAutoNextHandDelayMs={setAutoNextHandDelayMs}
+          autoFastForwardOnFold={autoFastForwardOnFold}
+          setAutoFastForwardOnFold={setAutoFastForwardOnFold}
+          historyAwarenessScale={historyAwarenessScale}
+          setHistoryAwarenessScale={setHistoryAwarenessScale}
+          debugMode={debugMode}
+          setDebugMode={setDebugMode}
+          onResetChips={handleResetChips}
+          onResetSettings={handleResetSettings}
+          onClose={() => setShowMetricsSettings(false)}
+        />
+      )}
 
       {showHandDb && (
         <HandHistoryDatabaseModal
