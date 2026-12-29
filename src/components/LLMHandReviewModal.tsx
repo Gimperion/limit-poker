@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
@@ -18,7 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import type { Suit } from '../poker/deck';
-import type { HeroDecisionSnapshot, ReviewedHand } from '../poker/handReview';
+import type { DecisionFlag, HeroDecisionSnapshot, ReviewedHand } from '../poker/handReview';
+import { LEAK_LABELS } from '../poker/handReview';
 import type {
   CompletedReviewTurn,
   LLMChatMessage,
@@ -31,12 +33,15 @@ import {
   buildFinalWrapUpPrompt,
   buildHandReviewSystemPrompt,
   createSavedLLMReview,
+  extractLLMLeakFlags,
   fetchOpenRouterStatus,
   formatHeroActionLabel,
   getHandReviewKey,
   loadSavedOpenRouterModel,
+  mergeDecisionFlags,
   saveOpenRouterModel,
   sendOpenRouterChat,
+  stripLeakTagsBlock,
 } from '../poker/llmReview';
 import { InlineCardPill, SuitIcon } from './PlayingCard';
 
@@ -189,6 +194,9 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
   const [wrapUpCompleted, setWrapUpCompleted] = useState<boolean>(
     () => savedReview?.wrapUpCompleted ?? false
   );
+  const [appliedLeaks, setAppliedLeaks] = useState<DecisionFlag[]>(
+    () => savedReview?.hand.flags ?? hand.flags ?? []
+  );
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [followUpText, setFollowUpText] = useState<string>('');
@@ -252,13 +260,14 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
   const persistProgress = (
     nextTurns: CompletedReviewTurn[],
     nextIdx: number,
-    nextWrapUp: boolean
+    nextWrapUp: boolean,
+    nextFlags: DecisionFlag[] = appliedLeaks
   ) => {
     onSaveReview(
       createSavedLLMReview({
         reviewKey,
         handCount: hand.handCount,
-        hand,
+        hand: { ...hand, flags: nextFlags },
         model,
         blindMode,
         completedTurns: nextTurns,
@@ -268,10 +277,17 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
     );
   };
 
+  const handleDismissLeak = (idx: number) => {
+    const nextFlags = appliedLeaks.filter((_, i) => i !== idx);
+    setAppliedLeaks(nextFlags);
+    persistProgress(completedTurns, nextDecisionIdx, wrapUpCompleted, nextFlags);
+  };
+
   const handleRestart = () => {
     setCompletedTurns([]);
     setNextDecisionIdx(0);
     setWrapUpCompleted(false);
+    setAppliedLeaks([]);
     setFocusedTurnIndex(null);
     setErrorMsg(null);
     setFollowUpText('');
@@ -348,13 +364,22 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         sessionApiKey,
       });
 
+      const cleanedReply = stripLeakTagsBlock(res.content);
+      const extracted = !blindMode
+        ? extractLLMLeakFlags(res.content, hand, targetSnap.street)
+        : { found: false, flags: [] };
+      const nextFlags = extracted.found
+        ? mergeDecisionFlags(appliedLeaks, extracted.flags)
+        : appliedLeaks;
+
       const newTurn: CompletedReviewTurn = {
         id: `turn-${targetSnap.turnIndex}`,
         title: turnTitle,
         subtitle: turnSubtitle,
         userPrompt,
-        assistantReply: res.content,
+        assistantReply: cleanedReply,
         snapshot: targetSnap,
+        appliedLeaks: extracted.found ? extracted.flags : undefined,
         modelUsed: res.model,
         totalTokens: res.usage?.total_tokens,
       };
@@ -364,8 +389,9 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
 
       setCompletedTurns(nextTurns);
       setNextDecisionIdx(updatedIdx);
+      setAppliedLeaks(nextFlags);
       setFocusedTurnIndex(targetSnap.turnIndex);
-      persistProgress(nextTurns, updatedIdx, wrapUpCompleted);
+      persistProgress(nextTurns, updatedIdx, wrapUpCompleted, nextFlags);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to reach OpenRouter.');
     } finally {
@@ -403,6 +429,11 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
         sessionApiKey,
       });
 
+      const cleanedReply = stripLeakTagsBlock(res.content);
+      const extracted = extractLLMLeakFlags(res.content, hand);
+      // Wrap-Up is the authoritative full-hand classification across all betting rounds
+      const nextFlags = extracted.found ? extracted.flags : appliedLeaks;
+
       const newTurn: CompletedReviewTurn = {
         id: 'wrap-up',
         title: 'Final Wrap-Up · Outcome & Takeaways',
@@ -412,8 +443,9 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
             ? `Ended Early · Rabbit Runout · Pot $${hand.finalPot.toFixed(0)}`
             : `Ended Early · Villain Reveal · Pot $${hand.finalPot.toFixed(0)}`,
         userPrompt,
-        assistantReply: res.content,
+        assistantReply: cleanedReply,
         isWrapUp: true,
+        appliedLeaks: extracted.found ? nextFlags : undefined,
         modelUsed: res.model,
         totalTokens: res.usage?.total_tokens,
       };
@@ -422,8 +454,9 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
       setCompletedTurns(nextTurns);
       setNextDecisionIdx(totalDecisions);
       setWrapUpCompleted(true);
+      setAppliedLeaks(nextFlags);
       setFocusedTurnIndex(null);
-      persistProgress(nextTurns, totalDecisions, true);
+      persistProgress(nextTurns, totalDecisions, true, nextFlags);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to reach OpenRouter.');
     } finally {
@@ -919,6 +952,54 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
               </div>
             )}
 
+            {/* AI-Classified Leaks Card */}
+            {(appliedLeaks.length > 0 || wrapUpCompleted) && (
+              <div className="llm-left-card">
+                <div className="llm-left-card-title">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <AlertTriangle
+                      size={13}
+                      style={{ color: appliedLeaks.length > 0 ? 'var(--accent-gold)' : 'var(--accent-emerald)' }}
+                    />
+                    <span>AI-Classified Leaks ({appliedLeaks.length})</span>
+                  </span>
+                  <span className="muted-small">Saved to DB</span>
+                </div>
+                {appliedLeaks.length > 0 ? (
+                  <div className="llm-leaks-list">
+                    {appliedLeaks.map((f, idx) => (
+                      <div key={`${f.street}-${f.category}-${idx}`} className={`review-flag-detail-box ${f.severity}`}>
+                        <div className="review-flag-headline llm-leak-headline-row">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                            <span className="review-street-chip">{f.street.toUpperCase()}</span>
+                            <span className={`review-flag-pill ${f.severity === 'major' ? 'flag-major' : 'flag-notable'}`}>
+                              {LEAK_LABELS[f.category]}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="llm-leak-dismiss-btn"
+                            onClick={() => handleDismissLeak(idx)}
+                            title="Dismiss this AI leak tag"
+                            aria-label={`Dismiss ${LEAK_LABELS[f.category]} leak`}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                        <div className="llm-leak-summary">{f.headline}</div>
+                        {f.detail && <div className="review-flag-sub">{f.detail}</div>}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="review-clean-banner" style={{ marginTop: '4px' }}>
+                    <CheckCircle2 size={13} style={{ color: 'var(--accent-emerald)', flexShrink: 0 }} />
+                    <span>No clear EV leaks tagged by AI Coach.</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Showdown Reveal Card (only shown after Wrap-Up) */}
             {wrapUpCompleted && hand.showdownHands.length > 0 && (
               <div className="llm-left-card">
@@ -1075,8 +1156,31 @@ export const LLMHandReviewModal: React.FC<LLMHandReviewModalProps> = ({
                       )}
 
                       <div className="llm-turn-body">
-                        {renderSafeMarkdown(turn.assistantReply)}
+                        {renderSafeMarkdown(stripLeakTagsBlock(turn.assistantReply))}
                       </div>
+
+                      {turn.appliedLeaks && (
+                        <div className="llm-turn-leaks-strip">
+                          {turn.appliedLeaks.length > 0 ? (
+                            <>
+                              <span className="muted-small">AI Leak Tags:</span>
+                              {turn.appliedLeaks.map((f, idx) => (
+                                <span
+                                  key={`${f.street}-${f.category}-${idx}`}
+                                  className={`review-flag-pill ${f.severity === 'major' ? 'flag-major' : 'flag-notable'}`}
+                                  title={f.detail}
+                                >
+                                  {f.street.toUpperCase()} · {LEAK_LABELS[f.category]}
+                                </span>
+                              ))}
+                            </>
+                          ) : turn.isWrapUp ? (
+                            <span className="review-flag-pill flag-clean">
+                              AI Verdict: No Clear Leaks
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
                   );
                 })

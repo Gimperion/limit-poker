@@ -1,6 +1,17 @@
 import { cardToString } from './deck';
-import type { ActionEvent } from './gameEngine';
-import type { HeroDecisionSnapshot, ReviewedHand } from './handReview';
+import type { ActionEvent, BettingStreet } from './gameEngine';
+import type {
+  DecisionFlag,
+  HeroDecisionSnapshot,
+  LeakCategory,
+  ReviewedHand,
+} from './handReview';
+import {
+  LEAK_CATEGORIES,
+  LEAK_DESCRIPTIONS,
+  LEAK_LABELS,
+  isLeakCategory,
+} from './handReview';
 
 export interface LLMChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -16,6 +27,7 @@ export interface CompletedReviewTurn {
   snapshot?: HeroDecisionSnapshot;
   isWrapUp?: boolean;
   isFollowUp?: boolean;
+  appliedLeaks?: DecisionFlag[];
   modelUsed?: string;
   totalTokens?: number;
 }
@@ -72,12 +84,15 @@ export const OPENROUTER_MODEL_PRESETS: { id: string; label: string }[] = [
 ];
 
 const MODEL_STORAGE_KEY = 'limit_poker_openrouter_model_v3';
-const REVIEWS_STORAGE_KEY = 'limit_poker_saved_llm_reviews_v1';
+const LEGACY_REVIEWS_STORAGE_KEY = 'limit_poker_saved_llm_reviews_v1';
+const REVIEWS_STORAGE_KEY = 'limit_poker_saved_llm_reviews_v2';
 const MAX_SAVED_LLM_REVIEWS = 25;
 
 export function loadSavedLLMReviews(): Record<string, SavedLLMReview> {
   if (typeof window === 'undefined' || !window.localStorage) return {};
   try {
+    // Clean up pre-reset review cache key if present
+    window.localStorage.removeItem(LEGACY_REVIEWS_STORAGE_KEY);
     const raw = window.localStorage.getItem(REVIEWS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
@@ -259,6 +274,15 @@ export function buildHandReviewSystemPrompt(hand: ReviewedHand): string {
     `1. **Pot Odds & Range Math**: Key numbers (pot in SB/BB, required equity vs. your estimated hand strength/outs against villains' ranges, and how Hero's hand interacts with the board texture).`,
     `2. **+EV Line Comparison**: Concrete strategic comparison of the available actions (Fold / Check-Call / Bet-Raise) under Fixed-Limit rules.`,
     `3. **Verdict**: Clear grade/recommendation on the highest-+EV play (and critique of Hero's chosen action when provided).`,
+    ``,
+    `## Leak Taxonomy & Structured Tagging`,
+    `You are the sole authority that classifies Hero leaks for this hand's database record. Use ONLY these exact category keys:`,
+    ...LEAK_CATEGORIES.map(cat => `- \`${cat}\` (${LEAK_LABELS[cat]}): ${LEAK_DESCRIPTIONS[cat]}`),
+    `- **Critical Calibration Rule**: Always narrow villains' ranges using ALL betting rounds (preflop + flop/turn/river bets, raises, check-raises, caps, and multi-way callers). Do NOT tag \`tight-postflop-fold\` solely because a hand had theoretical equity against a wide preflop range if later betting action heavily strengthens villain's range. Only tag a leak when Hero's play is a genuine EV error, not a close/defensible decision.`,
+    `- Whenever asked for leak tags, end your reply with a fenced \`\`\`leak-tags\`\`\` JSON array (or \`[]\` if Hero played cleanly):`,
+    '```leak-tags',
+    '[{"street":"turn","category":"neg-ev-call","severity":"notable","headline":"Short summary (<=90 chars)","detail":"Concise street-aware EV reason (<=200 chars)"}]',
+    '```',
   ].join('\n');
 }
 
@@ -428,7 +452,7 @@ export function buildDecisionTurnPrompt(params: {
   } else {
     lines.push(`**Hero's Actual Decision**: **${formatHeroActionLabel(snapshot)}**`);
     lines.push(
-      `**Task**: Analyze this ${streetUpper} spot mathematically and strategically, compare the alternatives, and critique whether Hero's **${formatHeroActionLabel(snapshot)}** was the highest-+EV Fixed-Limit play.`
+      `**Task**: Analyze this ${streetUpper} spot mathematically and strategically, compare the alternatives, and critique whether Hero's **${formatHeroActionLabel(snapshot)}** was the highest-+EV Fixed-Limit play. At the very end of your response, append a \`\`\`leak-tags\`\`\` JSON array with any clear leak Hero made on this ${streetUpper} decision (using only the allowed category keys, \`street: "${snapshot.street}"\`, and \`severity: "notable" | "major"\`), or \`[]\` if the play was sound or close.`
     );
   }
 
@@ -583,17 +607,161 @@ export function buildFinalWrapUpPrompt(
   }
 
   lines.push('');
+  const leakTagWrapUpInstruction =
+    ' Finally, at the very end of your response, append the authoritative full-hand ```leak-tags``` JSON array listing every clear leak Hero made across the entire hand (accounting for all betting rounds and narrowed ranges, using only the allowed category keys, `street`, `severity`, `headline`, and `detail`), or `[]` if Hero played cleanly with no clear leaks.';
+
   if (hasEarlyRabbitData || hasHeroFoldedShowdownWhatIf) {
     lines.push(
-      '**Task (Final Strategic Wrap-Up & What-If Plan)**: In ~220–300 words, strictly avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across the hand; (2) **Optimal Approach & Forward-Looking Turn/River Plan (What-If)** — how Hero should have approached the hand strategically and what the proactive game plan should have been going into the $8 turn and river (value vs. pot control, handling aggression, and adjusting to improving vs. blank/scare cards), grounded in a concrete "what-if" walkthrough using the rabbit-hunted runout and revealed villain card(s) while clearly separating sound +EV planning from hindsight outcome; and (3) **Opponent Read Updates** — what the revealed villain holding(s) tell us about updating our reads and exploiting these opponents going forward.'
+      '**Task (Final Strategic Wrap-Up & What-If Plan)**: In ~220–300 words, strictly avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across the hand; (2) **Optimal Approach & Forward-Looking Turn/River Plan (What-If)** — how Hero should have approached the hand strategically and what the proactive game plan should have been going into the $8 turn and river (value vs. pot control, handling aggression, and adjusting to improving vs. blank/scare cards), grounded in a concrete "what-if" walkthrough using the rabbit-hunted runout and revealed villain card(s) while clearly separating sound +EV planning from hindsight outcome; and (3) **Opponent Read Updates** — what the revealed villain holding(s) tell us about updating our reads and exploiting these opponents going forward.' +
+        leakTagWrapUpInstruction
     );
   } else {
     lines.push(
-      '**Task (Final Strategic Wrap-Up)**: In ~190–260 words, avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across all streets; (2) **Optimal Approach & Forward-Looking Turn/River Plan** — how Hero should have approached the hand as a cohesive line and what the proactive strategy should have been going into the $8 turn and river (thin value vs. bluff-catching, pot control, handling raises, and adapting to key runout cards); and (3) **Opponent Read Updates** — what any revealed showdown hands tell us about updating our reads and future adjustments against these opponents.'
+      '**Task (Final Strategic Wrap-Up)**: In ~190–260 words, avoid results-oriented bias while covering: (1) **Strategic Review & Leaks** — Hero\'s strongest decision and the biggest EV leak, mistake, or closest inflection point across all streets; (2) **Optimal Approach & Forward-Looking Turn/River Plan** — how Hero should have approached the hand as a cohesive line and what the proactive strategy should have been going into the $8 turn and river (thin value vs. bluff-catching, pot control, handling raises, and adapting to key runout cards); and (3) **Opponent Read Updates** — what any revealed showdown hands tell us about updating our reads and future adjustments against these opponents.' +
+        leakTagWrapUpInstruction
     );
   }
 
   return lines.join('\n');
+}
+
+const VALID_BETTING_STREETS = new Set<string>(['preflop', 'flop', 'turn', 'river']);
+const LEAK_TAGS_BLOCK_RE = /```(?:leak-tags|json)\s*([\s\S]*?)```/gi;
+
+/**
+ * Strips the machine-readable ```leak-tags``` block from an LLM reply so the coaching
+ * prose stays clean while leak pills are rendered separately in the UI.
+ */
+export function stripLeakTagsBlock(rawReply: string): string {
+  return rawReply
+    .replace(/```leak-tags\s*[\s\S]*?```/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Safely parses and validates LLM-emitted leak tags from a fenced ```leak-tags``` JSON block
+ * against strict allow-lists (`LeakCategory`, `BettingStreet`, severity, bounded strings).
+ * Returns `{ found: false, flags: [] }` when no structured leak-tags block is present.
+ */
+export function extractLLMLeakFlags(
+  rawReply: string,
+  hand: ReviewedHand,
+  streetFilter?: BettingStreet
+): { found: boolean; flags: DecisionFlag[] } {
+  const matches: { isExplicit: boolean; body: string }[] = [];
+  LEAK_TAGS_BLOCK_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LEAK_TAGS_BLOCK_RE.exec(rawReply)) !== null) {
+    const isExplicit = m[0].toLowerCase().startsWith('```leak-tags');
+    matches.push({ isExplicit, body: m[1].trim() });
+  }
+
+  // Prefer explicit ```leak-tags``` block (take the last one if multiple)
+  const explicitMatches = matches.filter(x => x.isExplicit);
+  const candidate =
+    explicitMatches.length > 0
+      ? explicitMatches[explicitMatches.length - 1]
+      : matches.length > 0 && matches[matches.length - 1].body.startsWith('[')
+        ? matches[matches.length - 1]
+        : null;
+
+  if (!candidate) {
+    return { found: false, flags: [] };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.body);
+  } catch {
+    return { found: false, flags: [] };
+  }
+
+  if (!Array.isArray(parsed)) {
+    return { found: false, flags: [] };
+  }
+
+  const flags: DecisionFlag[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+
+    const rawCat = typeof rec.category === 'string' ? rec.category.trim().toLowerCase() : '';
+    if (!isLeakCategory(rawCat)) continue;
+    const category: LeakCategory = rawCat;
+
+    const rawStreet = typeof rec.street === 'string' ? rec.street.trim().toLowerCase() : '';
+    const street: BettingStreet | null = VALID_BETTING_STREETS.has(rawStreet)
+      ? (rawStreet as BettingStreet)
+      : (streetFilter ?? null);
+    if (!street) continue;
+    if (streetFilter && street !== streetFilter) continue;
+
+    const dedupeKey = `${street}:${category}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const severity: 'notable' | 'major' = rec.severity === 'major' ? 'major' : 'notable';
+
+    // Match closest HeroDecisionSnapshot on this street to enrich pot/board/action metadata
+    const matchingSnap =
+      [...hand.decisionSnapshots].reverse().find(s => s.street === street) ??
+      hand.decisionSnapshots[hand.decisionSnapshots.length - 1];
+
+    const headlineRaw =
+      typeof rec.headline === 'string' && rec.headline.trim()
+        ? rec.headline.trim().slice(0, 120)
+        : LEAK_LABELS[category];
+    const detailRaw =
+      typeof rec.detail === 'string' && rec.detail.trim()
+        ? rec.detail.trim().slice(0, 300)
+        : LEAK_DESCRIPTIONS[category];
+
+    flags.push({
+      street,
+      category,
+      severity,
+      heroAction: matchingSnap?.heroAction ?? 'call',
+      headline: headlineRaw,
+      detail: detailRaw,
+      potBefore: matchingSnap?.potBefore ?? hand.finalPot,
+      toCall: matchingSnap?.toCall ?? 0,
+      boardAtDecision: matchingSnap ? [...matchingSnap.communityCards] : [...hand.finalBoard],
+      source: 'llm',
+    });
+
+    if (flags.length >= 8) break;
+  }
+
+  return { found: true, flags };
+}
+
+/**
+ * Merges newly classified per-turn LLM leak flags into a hand's existing flags
+ * (deduplicating by street + category and upgrading severity if needed).
+ */
+export function mergeDecisionFlags(
+  existing: DecisionFlag[],
+  incoming: DecisionFlag[]
+): DecisionFlag[] {
+  const byKey = new Map<string, DecisionFlag>();
+  for (const f of existing) {
+    byKey.set(`${f.street}:${f.category}`, f);
+  }
+  for (const f of incoming) {
+    byKey.set(`${f.street}:${f.category}`, f);
+  }
+  const streetOrder: Record<BettingStreet, number> = {
+    preflop: 0,
+    flop: 1,
+    turn: 2,
+    river: 3,
+  };
+  return Array.from(byKey.values()).sort(
+    (a, b) => streetOrder[a.street] - streetOrder[b.street]
+  );
 }
 
 export async function fetchOpenRouterStatus(): Promise<OpenRouterStatus> {

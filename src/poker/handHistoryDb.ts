@@ -2,7 +2,7 @@ import type { Card } from './deck';
 import { cardToString } from './deck';
 import type { ActionEvent, GameState, PositionName } from './gameEngine';
 import { getSeatPosition } from './gameEngine';
-import type { LeakCategory, ReviewedHand } from './handReview';
+import type { DecisionFlag, LeakCategory, ReviewedHand } from './handReview';
 import { getHandReviewKey } from './llmReview';
 import { getCanonicalHandKey } from './preflopModel';
 
@@ -377,6 +377,40 @@ export async function updateHandNotesInDb(params: {
       return { id: data.id, notes: data.notes, tags: Array.isArray(data.tags) ? data.tags : [] };
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateHandLeaksInDb(params: {
+  id?: number;
+  reviewKey?: string;
+  flags: DecisionFlag[];
+}): Promise<{
+  updatedCount: number;
+  leaksCount: number;
+  hasMajorLeak: boolean;
+  leakCategories: LeakCategory[];
+} | null> {
+  try {
+    const res = await fetch('/api/hands/leaks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      updatedCount?: number;
+      leaksCount?: number;
+      hasMajorLeak?: boolean;
+      leakCategories?: LeakCategory[];
+    };
+    return {
+      updatedCount: typeof data.updatedCount === 'number' ? data.updatedCount : 0,
+      leaksCount: typeof data.leaksCount === 'number' ? data.leaksCount : 0,
+      hasMajorLeak: Boolean(data.hasMajorLeak),
+      leakCategories: Array.isArray(data.leakCategories) ? data.leakCategories : [],
+    };
   } catch {
     return null;
   }

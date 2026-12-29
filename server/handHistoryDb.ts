@@ -12,6 +12,16 @@ const REVIEW_KEY_RE = /^[a-zA-Z0-9_-]{3,120}$/;
 const VALID_POSITIONS = new Set(['BTN', 'SB', 'BB', 'UTG', 'UTG+1', 'MP1', 'MP2', 'CO']);
 const VALID_BUCKETS = new Set(['early', 'mid', 'late', 'blinds']);
 const VALID_STREETS = new Set(['preflop', 'flop', 'turn', 'river', 'showdown']);
+const VALID_BETTING_STREETS = new Set(['preflop', 'flop', 'turn', 'river']);
+const VALID_LEAK_CATEGORIES = new Set([
+  'loose-preflop',
+  'tight-preflop',
+  'passive-preflop',
+  'neg-ev-call',
+  'tight-postflop-fold',
+  'missed-river-value',
+]);
+const VALID_HERO_ACTIONS = new Set(['fold', 'check', 'call', 'bet', 'raise']);
 const VALID_FILTERS = new Set([
   'all',
   'leaks',
@@ -950,6 +960,136 @@ export function updateHandNotes(params: {
   );
 
   return { id: params.id, notes: cleanNotes, tags: cleanTags };
+}
+
+export interface SanitizedLeakFlag {
+  street: string;
+  category: string;
+  severity: 'notable' | 'major';
+  heroAction: string;
+  headline: string;
+  detail: string;
+  potBefore: number;
+  toCall: number;
+  boardAtDecision: CardLike[];
+  source: 'llm';
+}
+
+/**
+ * Updates LLM-classified leak flags on all SQLite hand rows matching `reviewKey`
+ * (or a specific hand `id`), keeping summary columns (`leaks_count`, `has_major_leak`,
+ * `leak_categories_json`) and `reviewed_hand_json.flags` strictly in sync.
+ */
+export function updateHandLeaks(params: {
+  id?: number;
+  reviewKey?: string;
+  flags: unknown[];
+}): {
+  updatedCount: number;
+  leaksCount: number;
+  hasMajorLeak: boolean;
+  leakCategories: string[];
+} | null {
+  const db = getHandHistoryDb();
+  let rows: { id: number; reviewed_hand_json: string }[] = [];
+
+  if (typeof params.id === 'number' && Number.isInteger(params.id) && params.id > 0) {
+    const row = db
+      .prepare('SELECT id, reviewed_hand_json FROM hands WHERE id = ?')
+      .get(params.id) as { id: number; reviewed_hand_json: string } | undefined;
+    if (row) rows = [row];
+  } else if (typeof params.reviewKey === 'string' && REVIEW_KEY_RE.test(params.reviewKey.trim())) {
+    rows = db
+      .prepare('SELECT id, reviewed_hand_json FROM hands WHERE review_key = ?')
+      .all(params.reviewKey.trim()) as { id: number; reviewed_hand_json: string }[];
+  }
+
+  if (rows.length === 0) return null;
+
+  const cleanFlags: SanitizedLeakFlag[] = [];
+  const seen = new Set<string>();
+  const rawList = Array.isArray(params.flags) ? params.flags : [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const street = typeof rec.street === 'string' && VALID_BETTING_STREETS.has(rec.street) ? rec.street : null;
+    const category = typeof rec.category === 'string' && VALID_LEAK_CATEGORIES.has(rec.category) ? rec.category : null;
+    if (!street || !category) continue;
+
+    const dedupeKey = `${street}:${category}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const severity: 'notable' | 'major' = rec.severity === 'major' ? 'major' : 'notable';
+    const heroAction =
+      typeof rec.heroAction === 'string' && VALID_HERO_ACTIONS.has(rec.heroAction)
+        ? rec.heroAction
+        : 'call';
+    const headline = typeof rec.headline === 'string' ? rec.headline.trim().slice(0, 120) : category;
+    const detail = typeof rec.detail === 'string' ? rec.detail.trim().slice(0, 300) : '';
+    const potBefore = typeof rec.potBefore === 'number' && Number.isFinite(rec.potBefore) ? rec.potBefore : 0;
+    const toCall = typeof rec.toCall === 'number' && Number.isFinite(rec.toCall) ? rec.toCall : 0;
+    const boardAtDecision: CardLike[] = Array.isArray(rec.boardAtDecision)
+      ? rec.boardAtDecision
+          .filter(
+            (c): c is CardLike =>
+              Boolean(c) &&
+              typeof c === 'object' &&
+              typeof (c as CardLike).rank === 'number' &&
+              typeof (c as CardLike).suit === 'string'
+          )
+          .slice(0, 5)
+          .map(c => ({ rank: Math.trunc(c.rank), suit: c.suit.slice(0, 2) }))
+      : [];
+
+    cleanFlags.push({
+      street,
+      category,
+      severity,
+      heroAction,
+      headline,
+      detail,
+      potBefore,
+      toCall,
+      boardAtDecision,
+      source: 'llm',
+    });
+
+    if (cleanFlags.length >= 8) break;
+  }
+
+  const leaksCount = cleanFlags.length;
+  const hasMajorLeak = cleanFlags.some(f => f.severity === 'major');
+  const leakCategories = Array.from(new Set(cleanFlags.map(f => f.category)));
+
+  const updateStmt = db.prepare(
+    `UPDATE hands
+     SET leaks_count = ?,
+         has_major_leak = ?,
+         leak_categories_json = ?,
+         reviewed_hand_json = ?
+     WHERE id = ?`
+  );
+
+  for (const row of rows) {
+    const reviewedHand = safeJsonParse<Record<string, unknown>>(row.reviewed_hand_json, {});
+    reviewedHand.flags = cleanFlags;
+    updateStmt.run(
+      leaksCount,
+      hasMajorLeak ? 1 : 0,
+      JSON.stringify(leakCategories),
+      JSON.stringify(reviewedHand),
+      row.id
+    );
+  }
+
+  return {
+    updatedCount: rows.length,
+    leaksCount,
+    hasMajorLeak,
+    leakCategories,
+  };
 }
 
 export function deleteHandById(id: number): { deleted: boolean; totalAllHands: number } {

@@ -201,9 +201,9 @@ export const HandHistoryDatabaseModal: React.FC<HandHistoryDatabaseModalProps> =
     };
   }, [sessionId, position, filter, debouncedSearch, sortBy, page, isAiModalOpen, reloadToken, onTotalHandsChanged]);
 
-  // Load selected hand detail
+  // Load selected hand detail (also refreshes after closing AI Hand Review so newly applied LLM leaks appear immediately)
   useEffect(() => {
-    if (selectedHandId === null) return;
+    if (selectedHandId === null || isAiModalOpen) return;
     let active = true;
     fetchHandDetailFromDb(selectedHandId).then(res => {
       if (!active) return;
@@ -216,7 +216,7 @@ export const HandHistoryDatabaseModal: React.FC<HandHistoryDatabaseModalProps> =
     return () => {
       active = false;
     };
-  }, [selectedHandId]);
+  }, [selectedHandId, isAiModalOpen, reloadToken]);
 
   const handleToggleBookmark = async (hand: Pick<HandDbSummary, 'id' | 'sessionId' | 'handNumber' | 'isBookmarked'>) => {
     const nextVal = !hand.isBookmarked;
@@ -432,7 +432,7 @@ export const HandHistoryDatabaseModal: React.FC<HandHistoryDatabaseModalProps> =
               <span className="db-stat-val">${stats.avgPot.toFixed(1)}</span>
             </div>
             <div className="db-stat-chip">
-              <span className="metric-eyebrow">Leaks</span>
+              <span className="metric-eyebrow">AI Leaks</span>
               <span className="db-stat-val" style={{ color: stats.totalLeaks > 0 ? 'var(--accent-gold)' : 'var(--accent-emerald)' }}>
                 {stats.totalLeaks}
               </span>
@@ -833,19 +833,22 @@ export const HandHistoryDatabaseModal: React.FC<HandHistoryDatabaseModalProps> =
                 {/* TAB 1: REPLAY & NOTES */}
                 {detailTab === 'replay' && (
                   <div className="db-tab-content">
-                    {/* Flagged Leaks */}
+                    {/* AI-Classified Leaks */}
                     {detail.reviewedHand.flags.length > 0 && (
                       <div className="llm-left-card">
                         <div className="llm-left-card-title">
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                             <AlertTriangle size={13} style={{ color: 'var(--accent-gold)' }} />
-                            Flagged Decisions ({detail.reviewedHand.flags.length})
+                            AI-Classified Leaks ({detail.reviewedHand.flags.length})
                           </span>
                         </div>
                         {detail.reviewedHand.flags.map((f, idx) => (
                           <div key={idx} className={`review-flag-detail-box ${f.severity}`}>
                             <div className="review-flag-headline">
                               <span className="review-street-chip">{f.street.toUpperCase()}</span>
+                              <span className={`review-flag-pill ${f.severity === 'major' ? 'flag-major' : 'flag-notable'}`}>
+                                {LEAK_LABELS[f.category] ?? f.category}
+                              </span>
                               <span>{f.headline}</span>
                             </div>
                             <div className="review-flag-sub">{f.detail}</div>

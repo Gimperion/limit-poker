@@ -11,6 +11,7 @@ import {
   listHands,
   saveHandRecord,
   setHandBookmark,
+  updateHandLeaks,
   updateHandNotes,
 } from './server/handHistoryDb';
 import type { SaveHandInput } from './server/handHistoryDb';
@@ -442,6 +443,34 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
           return;
         }
 
+        if (subpath === '/leaks' && req.method === 'POST') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const id = typeof body.id === 'number' ? Math.trunc(body.id) : undefined;
+          const reviewKey =
+            typeof body.reviewKey === 'string' && REVIEW_KEY_RE.test(body.reviewKey.trim())
+              ? body.reviewKey.trim()
+              : undefined;
+          const flags = Array.isArray(body.flags) ? body.flags : null;
+
+          if ((!id && !reviewKey) || flags === null) {
+            sendJson(res, 400, { error: 'Invalid hand identifier or leak flags payload.' });
+            return;
+          }
+          const updated = updateHandLeaks({ id, reviewKey, flags });
+          if (!updated) {
+            sendJson(res, 200, {
+              ok: true,
+              updatedCount: 0,
+              leaksCount: 0,
+              hasMajorLeak: false,
+              leakCategories: [],
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...updated });
+          return;
+        }
+
         if (subpath === '/delete' && req.method === 'POST') {
           const body = (await readJsonBody(req)) as Record<string, unknown>;
           const id = typeof body.id === 'number' ? Math.trunc(body.id) : 0;
@@ -454,7 +483,15 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
           return;
         }
 
-        if (subpath === '/' || subpath === '/detail' || subpath === '/export' || subpath === '/bookmark' || subpath === '/notes' || subpath === '/delete') {
+        if (
+          subpath === '/' ||
+          subpath === '/detail' ||
+          subpath === '/export' ||
+          subpath === '/bookmark' ||
+          subpath === '/notes' ||
+          subpath === '/leaks' ||
+          subpath === '/delete'
+        ) {
           sendJson(res, 405, { error: 'Method not allowed' });
           return;
         }

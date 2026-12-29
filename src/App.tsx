@@ -11,12 +11,20 @@ import { HandHistoryDatabaseModal } from './components/HandHistoryDatabaseModal'
 
 import {
   createInitialState,
+  getRandomButtonIndex,
+  getSeatPosition,
   startHand,
   processAction,
   triggerAIAction,
   fastForwardHand,
 } from './poker/gameEngine';
 import type { GameState } from './poker/gameEngine';
+import {
+  DEFAULT_SIM_SETTINGS,
+  loadSimSettings,
+  saveSimSettings,
+} from './poker/simSettings';
+import type { SimSettings } from './poker/simSettings';
 import { makeAIDecision } from './poker/ai';
 import {
   createEmptySessionMemory,
@@ -36,6 +44,7 @@ import {
   recordHeroDecisionSnapshot,
   finalizeHandReview,
   toggleHandBookmark,
+  applyHandLeaksToSessionReview,
 } from './poker/handReview';
 import type { ReviewedHand, SessionReviewState } from './poker/handReview';
 import type { SavedLLMReview } from './poker/llmReview';
@@ -53,6 +62,7 @@ import {
   fetchHandsFromDb,
   saveHandToDb,
   setHandBookmarkInDb,
+  updateHandLeaksInDb,
 } from './poker/handHistoryDb';
 
 interface SimState {
@@ -80,13 +90,66 @@ export const App: React.FC = () => {
   }));
   const { gameState, sessionMemory, sessionReview } = simState;
 
-  const [speed, setSpeed] = useState<number>(800);
-  const [autoPlayHero, setAutoPlayHero] = useState<boolean>(false);
-  const [autoNextHand, setAutoNextHand] = useState<boolean>(false);
-  const [autoFastForwardOnFold, setAutoFastForwardOnFold] = useState<boolean>(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
-  const [historyAwarenessScale, setHistoryAwarenessScale] = useState<number>(1.0);
-  const [debugMode, setDebugMode] = useState<boolean>(false);
+  const [simSettings, setSimSettings] = useState<SimSettings>(loadSimSettings);
+  const {
+    speed,
+    autoPlayHero,
+    autoNextHand,
+    autoNextHandDelayMs,
+    autoFastForwardOnFold,
+    sidebarCollapsed,
+    historyAwarenessScale,
+    debugMode,
+  } = simSettings;
+
+  const updateSimSettings = useCallback((patch: Partial<SimSettings>) => {
+    setSimSettings(prev => ({ ...prev, ...patch }));
+  }, []);
+
+  const setSpeed = useCallback((val: number) => updateSimSettings({ speed: val }), [updateSimSettings]);
+  const setAutoPlayHero = useCallback((val: boolean) => updateSimSettings({ autoPlayHero: val }), [updateSimSettings]);
+  const setAutoFastForwardOnFold = useCallback(
+    (val: boolean) => updateSimSettings({ autoFastForwardOnFold: val }),
+    [updateSimSettings]
+  );
+  const setSidebarCollapsed = useCallback(
+    (val: boolean) => updateSimSettings({ sidebarCollapsed: val }),
+    [updateSimSettings]
+  );
+  const setHistoryAwarenessScale = useCallback(
+    (val: number) => updateSimSettings({ historyAwarenessScale: val }),
+    [updateSimSettings]
+  );
+  const setDebugMode = useCallback((val: boolean) => updateSimSettings({ debugMode: val }), [updateSimSettings]);
+  const setAutoNextHandDelayMs = useCallback(
+    (val: number) => updateSimSettings({ autoNextHandDelayMs: val }),
+    [updateSimSettings]
+  );
+
+  const [autoNextPausedForHand, setAutoNextPausedForHand] = useState<boolean>(false);
+  const [autoNextCountdown, setAutoNextCountdown] = useState<{
+    handCount: number;
+    remainingMs: number;
+  } | null>(null);
+
+  const setAutoNextHand = useCallback(
+    (val: boolean) => {
+      setAutoNextPausedForHand(false);
+      updateSimSettings({ autoNextHand: val });
+    },
+    [updateSimSettings]
+  );
+
+  const handleResetSettings = useCallback(() => {
+    setAutoNextPausedForHand(false);
+    setSimSettings({ ...DEFAULT_SIM_SETTINGS });
+  }, []);
+
+  // Automatically persist simulation settings across sessions
+  useEffect(() => {
+    saveSimSettings(simSettings);
+  }, [simSettings]);
+
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
   const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
   const [showHandDb, setShowHandDb] = useState<boolean>(false);
@@ -102,6 +165,19 @@ export const App: React.FC = () => {
       const next = { ...prev, [review.reviewKey]: review };
       saveSavedLLMReviews(next);
       return next;
+    });
+    // Sync LLM-classified leak tags into current session review state & SQLite database
+    setSimState(prev => ({
+      ...prev,
+      sessionReview: applyHandLeaksToSessionReview(
+        prev.sessionReview,
+        review.hand,
+        review.hand.flags
+      ),
+    }));
+    void updateHandLeaksInDb({
+      reviewKey: review.reviewKey,
+      flags: review.hand.flags,
     });
     // Persist permanently to data/llm-reviews/<reviewKey>.json (uncapped archive for future leak analysis)
     void persistLLMReviewToDisk(review);
@@ -167,9 +243,21 @@ export const App: React.FC = () => {
   const handleDeleteLLMReview = useCallback((reviewKey: string) => {
     setSavedLLMReviews(prev => {
       if (!(reviewKey in prev)) return prev;
+      const existing = prev[reviewKey];
       const next = { ...prev };
       delete next[reviewKey];
       saveSavedLLMReviews(next);
+      if (existing) {
+        setSimState(simPrev => ({
+          ...simPrev,
+          sessionReview: applyHandLeaksToSessionReview(
+            simPrev.sessionReview,
+            existing.hand,
+            []
+          ),
+        }));
+        void updateHandLeaksInDb({ reviewKey, flags: [] });
+      }
       return next;
     });
   }, []);
@@ -209,19 +297,65 @@ export const App: React.FC = () => {
     []
   );
 
-  // Reset all players' stack sizes to $400 and clear session stats & review (starts a fresh DB session)
+  // Reset all players' stack sizes to $400 and clear session stats & review (starts a fresh DB session with random Hero seat)
   const handleResetChips = useCallback(() => {
+    if (nextHandTimeoutRef.current) {
+      clearTimeout(nextHandTimeoutRef.current);
+      nextHandTimeoutRef.current = null;
+    }
     setSessionId(createSessionId());
     lastSavedDbKeyRef.current = '';
-    setSimState(prev => ({
-      gameState: {
-        ...prev.gameState,
-        handCount: 0,
-        players: prev.gameState.players.map(p => ({ ...p, chips: 400 })),
-      },
-      sessionMemory: createEmptySessionMemory(),
-      sessionReview: createEmptySessionReview(),
-    }));
+    setAutoNextPausedForHand(false);
+    setAutoNextCountdown(null);
+    setSimState(prev => {
+      const nextBtnIndex = getRandomButtonIndex(8);
+      const nextSbIndex = (nextBtnIndex + 1) % 8;
+      const nextBbIndex = (nextBtnIndex + 2) % 8;
+      const heroStartPos = getSeatPosition(0, nextBtnIndex);
+      return {
+        gameState: {
+          ...prev.gameState,
+          players: prev.gameState.players.map(p => ({
+            ...p,
+            chips: 400,
+            holeCards: [],
+            isActive: false,
+            isAllIn: false,
+            currentStreetBet: 0,
+            totalHandBet: 0,
+            lastAction: '',
+            hasActed: false,
+            showCards: p.isHero,
+            handEvaluation: undefined,
+            streetBets: { preflop: 0, flop: 0, turn: 0, river: 0 },
+            streetActions: { preflop: [], flop: [], turn: [], river: [] },
+          })),
+          deck: [],
+          communityCards: [],
+          pot: 0,
+          rake: 0,
+          btnIndex: nextBtnIndex,
+          sbIndex: nextSbIndex,
+          bbIndex: nextBbIndex,
+          activePlayerIndex: -1,
+          currentStreet: 'complete',
+          currentBet: 0,
+          raisesCount: 0,
+          winners: [],
+          winnerDescriptions: [],
+          handCount: 0,
+          preflopAggressorId: null,
+          actionLog: [],
+          sawFlopPlayerIds: [],
+          reachedShowdown: false,
+          handHistory: [
+            `Stacks & session stats reset. You start at ${heroStartPos}. Press 'Start New Hand' to begin.`,
+          ],
+        },
+        sessionMemory: createEmptySessionMemory(),
+        sessionReview: createEmptySessionReview(),
+      };
+    });
   }, []);
 
   // Toggle manual bookmark on a hand in Session Review (and sync to SQLite if already completed)
@@ -261,6 +395,8 @@ export const App: React.FC = () => {
       clearTimeout(nextHandTimeoutRef.current);
       nextHandTimeoutRef.current = null;
     }
+    setAutoNextPausedForHand(false);
+    setAutoNextCountdown(null);
     commitTransition(prev => {
       const heroStartChips = prev.gameState.players[0].chips <= 0 ? 400 : prev.gameState.players[0].chips;
       const heroImageBeforeHand = buildHeroImageSnapshot(prev.sessionMemory.byPlayer[0]);
@@ -333,21 +469,56 @@ export const App: React.FC = () => {
     [gameState.handCount, preflopActionCount, gameState.communityCards.length]
   );
 
+  // Dedicated Auto-Start Next Hand loop (isolated from AI speed/setting changes so timer never resets spuriously)
+  const shouldAutoStartNextHand =
+    gameState.currentStreet === 'complete' &&
+    gameState.handCount > 0 &&
+    autoNextHand &&
+    !autoNextPausedForHand &&
+    !reviewingHand &&
+    !showHandDb;
+
+  useEffect(() => {
+    if (!shouldAutoStartNextHand) {
+      return;
+    }
+
+    const targetHand = gameState.handCount;
+    const delayMs = autoNextHandDelayMs;
+    const deadline = Date.now() + delayMs;
+
+    const intervalId = setInterval(() => {
+      const remaining = Math.max(0, deadline - Date.now());
+      setAutoNextCountdown({ handCount: targetHand, remainingMs: remaining });
+    }, 100);
+
+    const timeoutId = setTimeout(() => {
+      clearInterval(intervalId);
+      setAutoNextCountdown(null);
+      handleStartHand();
+    }, delayMs);
+
+    nextHandTimeoutRef.current = timeoutId;
+
+    return () => {
+      clearInterval(intervalId);
+      clearTimeout(timeoutId);
+      if (nextHandTimeoutRef.current === timeoutId) {
+        nextHandTimeoutRef.current = null;
+      }
+    };
+  }, [shouldAutoStartNextHand, gameState.handCount, autoNextHandDelayMs, handleStartHand]);
+
+  const autoNextRemainingMs = shouldAutoStartNextHand
+    ? (autoNextCountdown?.handCount === gameState.handCount
+        ? autoNextCountdown.remainingMs
+        : autoNextHandDelayMs)
+    : null;
+
   // Main Simulation loop: manages AI turns and Auto-Play Hero actions
   useEffect(() => {
-    const isComplete = gameState.currentStreet === 'complete';
-    if (isComplete) {
-      if (autoNextHand && !reviewingHand && !showHandDb) {
-        nextHandTimeoutRef.current = setTimeout(() => {
-          handleStartHand();
-        }, 2200);
-      }
-      return () => {
-        if (nextHandTimeoutRef.current) {
-          clearTimeout(nextHandTimeoutRef.current);
-          nextHandTimeoutRef.current = null;
-        }
-      };
+    if (gameState.currentStreet === 'complete' || gameState.currentStreet === 'showdown') {
+      return;
     }
 
     const activeIdx = gameState.activePlayerIndex;
@@ -416,13 +587,9 @@ export const App: React.FC = () => {
     gameState.players,
     speed,
     autoPlayHero,
-    autoNextHand,
     autoFastForwardOnFold,
     historyAwarenessScale,
-    reviewingHand,
-    showHandDb,
     commitTransition,
-    handleStartHand,
   ]);
 
   const lastHandForAIReview =
@@ -505,6 +672,11 @@ export const App: React.FC = () => {
           hasSavedAIReview={lastHandHasSavedAIReview}
           opponentRanges={opponentRanges}
           debugMode={debugMode}
+          autoNextHand={autoNextHand}
+          autoNextHandDelayMs={autoNextHandDelayMs}
+          autoNextRemainingMs={autoNextRemainingMs}
+          autoNextPausedForHand={autoNextPausedForHand}
+          onToggleAutoNextPause={() => setAutoNextPausedForHand(prev => !prev)}
         />
 
         <div className="panels-grid">
@@ -523,6 +695,8 @@ export const App: React.FC = () => {
             setAutoPlayHero={setAutoPlayHero}
             autoNextHand={autoNextHand}
             setAutoNextHand={setAutoNextHand}
+            autoNextHandDelayMs={autoNextHandDelayMs}
+            setAutoNextHandDelayMs={setAutoNextHandDelayMs}
             autoFastForwardOnFold={autoFastForwardOnFold}
             setAutoFastForwardOnFold={setAutoFastForwardOnFold}
             historyAwarenessScale={historyAwarenessScale}
@@ -530,6 +704,7 @@ export const App: React.FC = () => {
             debugMode={debugMode}
             setDebugMode={setDebugMode}
             onResetChips={handleResetChips}
+            onResetSettings={handleResetSettings}
           />
         </div>
       </main>

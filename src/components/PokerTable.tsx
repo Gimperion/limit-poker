@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { FastForward, ArrowUp, ChevronsUp, Zap, CornerUpRight, Sparkles } from 'lucide-react';
+import { FastForward, ArrowUp, ChevronsUp, Zap, CornerUpRight, Sparkles, Pause, Play } from 'lucide-react';
 import type { ActionEvent, BettingStreet, GameState } from '../poker/gameEngine';
 import { getSeatPosition } from '../poker/gameEngine';
 import type { OpponentRangeEstimate } from '../poker/rangeEstimator';
@@ -16,6 +16,11 @@ interface PokerTableProps {
   hasSavedAIReview?: boolean;
   opponentRanges: Record<number, OpponentRangeEstimate>;
   debugMode?: boolean;
+  autoNextHand?: boolean;
+  autoNextHandDelayMs?: number;
+  autoNextRemainingMs?: number | null;
+  autoNextPausedForHand?: boolean;
+  onToggleAutoNextPause?: () => void;
 }
 
 type AggroTier = 'none' | 'bet' | 'raise' | 'rereaise' | 'cap';
@@ -119,6 +124,11 @@ export const PokerTable: React.FC<PokerTableProps> = ({
   hasSavedAIReview = false,
   opponentRanges,
   debugMode = false,
+  autoNextHand = false,
+  autoNextHandDelayMs = 2000,
+  autoNextRemainingMs = null,
+  autoNextPausedForHand = false,
+  onToggleAutoNextPause,
 }) => {
   const [hoveredSeatIdx, setHoveredSeatIdx] = useState<number | null>(null);
 
@@ -269,13 +279,20 @@ export const PokerTable: React.FC<PokerTableProps> = ({
                     <strong>{latestAggressor.shortName}</strong> ({latestAggressor.position}) {latestAggressor.verb} <strong>${latestAggressor.targetBet}</strong>
                   </span>
                 </div>
+              ) : !isHandActive && autoNextRemainingMs !== null ? (
+                <span className="auto-next-status-pill">
+                  {rake > 0 ? `Rake: $${rake.toFixed(2)} • ` : ''}
+                  Next hand in {(autoNextRemainingMs / 1000).toFixed(1)}s
+                </span>
               ) : rake > 0 ? (
                 <span className="rake-info">Rake: ${rake.toFixed(2)}</span>
               ) : (
                 <span className="street-idle-label">
                   {isBettingStreet
                     ? `${currentStreet.toUpperCase()} • ${currentBet > 0 ? `To call $${currentBet}` : 'No bet yet'}`
-                    : 'Ready for next hand'}
+                    : gameState.handCount === 0
+                      ? `Starting seat: ${getSeatPosition(0, btnIndex)} • Ready to deal`
+                      : 'Ready for next hand'}
                 </span>
               )}
             </div>
@@ -477,14 +494,49 @@ export const PokerTable: React.FC<PokerTableProps> = ({
             </div>
           )
         ) : (
-          <div style={{ display: 'flex', gap: '12px' }}>
+          <div style={{ display: 'flex', gap: '10px' }}>
             <button
-              className="btn btn-primary"
+              className={`btn btn-primary ${autoNextRemainingMs !== null ? 'btn-auto-countdown' : ''}`}
               onClick={onStartHand}
               style={{ flex: 2 }}
             >
-              Start New Hand
+              <span>Start New Hand</span>
+              {autoNextRemainingMs !== null ? (
+                <span className="btn-subtext">
+                  Auto-starting in {(autoNextRemainingMs / 1000).toFixed(1)}s (click to deal now)
+                </span>
+              ) : autoNextHand && gameState.handCount > 0 && autoNextPausedForHand ? (
+                <span className="btn-subtext">Auto-start paused for this hand</span>
+              ) : autoNextHand && gameState.handCount === 0 ? (
+                <span className="btn-subtext">
+                  Auto-start ON ({(autoNextHandDelayMs / 1000).toFixed(1)}s after each hand)
+                </span>
+              ) : null}
+              {autoNextRemainingMs !== null && autoNextHandDelayMs > 0 && (
+                <span
+                  className="btn-countdown-bar"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (autoNextRemainingMs / autoNextHandDelayMs) * 100))}%`,
+                  }}
+                />
+              )}
             </button>
+            {autoNextHand && gameState.handCount > 0 && onToggleAutoNextPause && (
+              <button
+                type="button"
+                className="btn btn-auto-pause"
+                onClick={onToggleAutoNextPause}
+                title={autoNextPausedForHand ? 'Resume auto-start countdown' : 'Pause auto-start for this hand'}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  {autoNextPausedForHand ? <Play size={14} /> : <Pause size={14} />}
+                  <span>{autoNextPausedForHand ? 'Resume' : 'Pause'}</span>
+                </span>
+                <span className="btn-subtext">
+                  {autoNextPausedForHand ? 'Auto-deal' : 'Hold hand'}
+                </span>
+              </button>
+            )}
             {onOpenAIReview && (
               <button
                 type="button"

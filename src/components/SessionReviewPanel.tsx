@@ -59,11 +59,6 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
     pending,
   } = reviewState;
 
-  const cleanPct =
-    totalDecisionsEvaluated > 0
-      ? Math.max(0, ((totalDecisionsEvaluated - totalLeaksFlagged) / totalDecisionsEvaluated) * 100)
-      : null;
-
   const topLeakEntries = (Object.entries(leakCounts) as [LeakCategory, number][])
     .filter(([, count]) => count > 0)
     .sort((a, b) => b[1] - a[1]);
@@ -205,7 +200,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
           <div className="review-hand-details">
             {hand.flags.length > 0 && (
               <div className="review-flags-section">
-                <div className="review-detail-label">Flagged Decision{hand.flags.length > 1 ? 's' : ''}</div>
+                <div className="review-detail-label">AI-Classified Leak{hand.flags.length > 1 ? 's' : ''}</div>
                 {hand.flags.map((f, idx) => (
                   <div key={idx} className={`review-flag-detail-box ${f.severity}`}>
                     <div className="review-flag-headline">
@@ -285,7 +280,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
 
       <div className="live-stats-scroll">
         <div className="live-section-stack">
-          {/* Discipline & Leak Summary Card */}
+          {/* Discipline & AI Leak Summary Card */}
           <div className="spot-header-card">
             <div className="review-summary-metrics">
               <div className="review-metric-box">
@@ -293,25 +288,13 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
                 <span className="review-metric-val">{totalDecisionsEvaluated}</span>
               </div>
               <div className="review-metric-box">
-                <span className="metric-eyebrow">Clean Play</span>
-                <span
-                  className="review-metric-val"
-                  style={{
-                    color:
-                      cleanPct === null
-                        ? 'var(--text-muted)'
-                        : cleanPct >= 88
-                          ? 'var(--accent-emerald)'
-                          : cleanPct >= 75
-                            ? 'var(--accent-gold)'
-                            : 'var(--accent-rose)',
-                  }}
-                >
-                  {cleanPct !== null ? `${cleanPct.toFixed(0)}%` : '—'}
+                <span className="metric-eyebrow">AI Reviews</span>
+                <span className="review-metric-val" style={{ color: 'var(--accent-cyan)' }}>
+                  {aiReviewedCount}
                 </span>
               </div>
               <div className="review-metric-box">
-                <span className="metric-eyebrow">Flags</span>
+                <span className="metric-eyebrow">AI Leaks</span>
                 <span
                   className="review-metric-val"
                   style={{ color: totalLeaksFlagged > 0 ? 'var(--accent-rose)' : 'var(--accent-emerald)' }}
@@ -325,7 +308,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
               <div className="review-patterns-list">
                 <div className="review-detail-label" style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                   <AlertTriangle size={12} style={{ color: 'var(--accent-gold)' }} />
-                  <span>Recurring Session Leaks</span>
+                  <span>AI-Classified Session Leaks</span>
                 </div>
                 {topLeakEntries.map(([cat, count]) => (
                   <div key={cat} className="review-pattern-row">
@@ -337,11 +320,11 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
             ) : totalDecisionsEvaluated > 0 ? (
               <div className="review-clean-banner">
                 <CheckCircle2 size={14} style={{ color: 'var(--accent-emerald)', flexShrink: 0 }} />
-                <span>No leaks flagged yet across {totalDecisionsEvaluated} Hero decisions.</span>
+                <span>No AI leaks tagged yet. Run AI Hand Review on any hand to classify leaks.</span>
               </div>
             ) : (
               <div className="muted-small" style={{ textAlign: 'center', marginTop: '6px' }}>
-                Play hands manually to track preflop range discipline, postflop EV edges, and big pots.
+                Play hands manually, then use AI Hand Review to analyze spots and classify leaks.
               </div>
             )}
 
@@ -411,7 +394,7 @@ export const SessionReviewPanel: React.FC<SessionReviewPanelProps> = ({
                 No {filter === 'all' ? 'notable' : filter.replace('-', ' ')} hands yet
               </div>
               <div className="muted-small" style={{ lineHeight: 1.4 }}>
-                Hands with preflop/postflop leaks, big swings (≥$24), or manual bookmarks appear here automatically.
+                Big pots (≥$24), manual bookmarks, and hands with AI-classified leaks appear here automatically.
               </div>
             </div>
           )}

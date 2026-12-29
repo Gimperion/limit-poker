@@ -129,8 +129,22 @@ function clonePlayer(p: Player): Player {
   };
 }
 
+export function getRandomButtonIndex(tableSize = 8): number {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    const maxUnbiased = Math.floor(256 / tableSize) * tableSize;
+    const buf = new Uint8Array(1);
+    let val: number;
+    do {
+      globalThis.crypto.getRandomValues(buf);
+      val = buf[0];
+    } while (val >= maxUnbiased);
+    return val % tableSize;
+  }
+  return Math.floor(Math.random() * tableSize);
+}
+
 // Initial state creator
-export function createInitialState(): GameState {
+export function createInitialState(initialBtnIndex?: number): GameState {
   const players: Player[] = [
     {
       id: 0,
@@ -176,20 +190,33 @@ export function createInitialState(): GameState {
     });
   }
 
+  const btnIndex =
+    typeof initialBtnIndex === 'number' &&
+    Number.isInteger(initialBtnIndex) &&
+    initialBtnIndex >= 0 &&
+    initialBtnIndex < 8
+      ? initialBtnIndex
+      : getRandomButtonIndex(8);
+  const sbIndex = (btnIndex + 1) % 8;
+  const bbIndex = (btnIndex + 2) % 8;
+  const heroStartPos = getSeatPosition(0, btnIndex);
+
   return {
     players,
     deck: [],
     communityCards: [],
     pot: 0,
     rake: 0,
-    btnIndex: 0, // Seat 0 starts as dealer
-    sbIndex: 1,
-    bbIndex: 2,
+    btnIndex,
+    sbIndex,
+    bbIndex,
     activePlayerIndex: -1,
     currentStreet: 'complete',
     currentBet: 0,
     raisesCount: 0,
-    handHistory: ["Welcome to 4/8 Limit Texas Hold'em. Press 'Start New Hand' to begin."],
+    handHistory: [
+      `Welcome to 4/8 Limit Texas Hold'em. You start at ${heroStartPos}. Press 'Start New Hand' to begin.`,
+    ],
     winners: [],
     winnerDescriptions: [],
     handCount: 0,

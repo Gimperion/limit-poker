@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Settings, RefreshCw } from 'lucide-react';
+import { Settings, RefreshCw, RotateCcw } from 'lucide-react';
 
 interface SettingsPanelProps {
   speed: number;
@@ -8,6 +8,8 @@ interface SettingsPanelProps {
   setAutoPlayHero: (val: boolean) => void;
   autoNextHand: boolean;
   setAutoNextHand: (val: boolean) => void;
+  autoNextHandDelayMs: number;
+  setAutoNextHandDelayMs: (val: number) => void;
   autoFastForwardOnFold: boolean;
   setAutoFastForwardOnFold: (val: boolean) => void;
   historyAwarenessScale: number;
@@ -15,6 +17,7 @@ interface SettingsPanelProps {
   debugMode: boolean;
   setDebugMode: (val: boolean) => void;
   onResetChips: () => void;
+  onResetSettings: () => void;
 }
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
@@ -24,6 +27,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   setAutoPlayHero,
   autoNextHand,
   setAutoNextHand,
+  autoNextHandDelayMs,
+  setAutoNextHandDelayMs,
   autoFastForwardOnFold,
   setAutoFastForwardOnFold,
   historyAwarenessScale,
@@ -31,6 +36,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   debugMode,
   setDebugMode,
   onResetChips,
+  onResetSettings,
 }) => {
   const getSpeedLabel = (ms: number) => {
     if (ms >= 1200) return 'Slow';
@@ -51,10 +57,29 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   return (
     <div className="settings-card">
-      <h3 className="panel-title">
-        <Settings size={16} style={{ verticalAlign: 'middle', marginRight: '6px' }} />
-        Simulation Settings
-      </h3>
+      <div className="panel-title settings-panel-header">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <Settings size={16} />
+          <span>Simulation Settings</span>
+        </span>
+        <div className="settings-header-actions">
+          <span
+            className="settings-saved-pill"
+            title="All simulation settings are saved automatically in your browser between games"
+          >
+            Auto-saved
+          </span>
+          <button
+            type="button"
+            onClick={onResetSettings}
+            className="settings-reset-link"
+            title="Restore default simulation settings"
+          >
+            <RotateCcw size={12} />
+            <span>Defaults</span>
+          </button>
+        </div>
+      </div>
 
       <div className="setting-item">
         <div className="setting-label">
@@ -112,6 +137,26 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           />
           <span>Auto-Start Next Hand</span>
         </label>
+
+        {autoNextHand && (
+          <div className="setting-item settings-sub-slider">
+            <div className="setting-label">
+              <span>Next Hand Delay</span>
+              <span style={{ color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>
+                {(autoNextHandDelayMs / 1000).toFixed(1)}s
+              </span>
+            </div>
+            <input
+              type="range"
+              min="500"
+              max="5000"
+              step="500"
+              value={autoNextHandDelayMs}
+              onChange={(e) => setAutoNextHandDelayMs(Number(e.target.value))}
+              className="slider"
+            />
+          </div>
+        )}
 
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', cursor: 'pointer' }}>
           <input

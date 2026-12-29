@@ -17,6 +17,15 @@ export type LeakCategory =
   | 'tight-postflop-fold'
   | 'missed-river-value';
 
+export const LEAK_CATEGORIES: readonly LeakCategory[] = [
+  'loose-preflop',
+  'tight-preflop',
+  'passive-preflop',
+  'neg-ev-call',
+  'tight-postflop-fold',
+  'missed-river-value',
+] as const;
+
 export const LEAK_LABELS: Record<LeakCategory, string> = {
   'loose-preflop': 'Too Loose Preflop',
   'tight-preflop': 'Tight Preflop Fold',
@@ -25,6 +34,21 @@ export const LEAK_LABELS: Record<LeakCategory, string> = {
   'tight-postflop-fold': 'Folded +EV Spot',
   'missed-river-value': 'Missed River Value',
 };
+
+export const LEAK_DESCRIPTIONS: Record<LeakCategory, string> = {
+  'loose-preflop': 'Entered or raised preflop with a hand too weak/dominated for the position and action.',
+  'tight-preflop': 'Folded a clearly playable or profitable hand preflop given position and pot odds.',
+  'passive-preflop': 'Open-limped or flat-called preflop with a hand that strongly merits raising for value/isolation.',
+  'neg-ev-call': 'Called a postflop bet or raise without sufficient equity/implied odds against villain’s street-narrowed range.',
+  'tight-postflop-fold': 'Folded a clearly +EV postflop spot where Hero still has enough equity/outs against villain’s actual betting-narrowed range.',
+  'missed-river-value': 'Checked back or flat-called the river with a strong hand that clearly merited a thin/value bet or raise.',
+};
+
+const LEAK_CATEGORY_SET = new Set<string>(LEAK_CATEGORIES);
+
+export function isLeakCategory(val: unknown): val is LeakCategory {
+  return typeof val === 'string' && LEAK_CATEGORY_SET.has(val);
+}
 
 export interface DecisionFlag {
   street: BettingStreet;
@@ -36,6 +60,7 @@ export interface DecisionFlag {
   potBefore: number;
   toCall: number;
   boardAtDecision: Card[];
+  source?: 'llm';
 }
 
 export interface OpponentRangeSnapshot {
@@ -287,8 +312,9 @@ function buildActiveOpponentSnapshots(
 
 /**
  * Captures a complete, spoiler-free snapshot of a manual Hero decision (including
- * preflop targets / postflop range-weighted equity / estimated opponent ranges)
- * and detects any leak flag in a single pass.
+ * preflop targets / postflop pot odds, outs, and estimated opponent ranges).
+ * Leak classification is intentionally left null here and applied only by AI Hand Review
+ * so multi-street betting context is properly accounted for.
  */
 export function captureHeroDecisionSnapshot(params: {
   state: GameState;
@@ -328,12 +354,12 @@ export function captureHeroDecisionSnapshot(params: {
   const activeOpponents = buildActiveOpponentSnapshots(state, opponentRanges);
   const actionEventsDelta = state.actionLog.slice(lastActionLogIndex);
 
-  let flag: DecisionFlag | null = null;
+  const flag: DecisionFlag | null = null;
   let preflopMath: HeroDecisionSnapshot['preflopMath'];
   let postflopMath: HeroDecisionSnapshot['postflopMath'];
 
   // =========================================================================
-  // PREFLOP EVALUATION
+  // PREFLOP CONTEXT SNAPSHOT
   // =========================================================================
   if (street === 'preflop') {
     const entered = new Set<number>();
@@ -384,59 +410,9 @@ export function captureHeroDecisionSnapshot(params: {
       recommendedAction: report.recommendedAction,
       reasonTags: [...report.reasonTags],
     };
-
-    if ((action === 'call' || action === 'raise') && toCall > 0 && report.verdict === 'Too Loose') {
-      const overBy = report.contextPercentile - report.effectiveTargetVpip;
-      const isMajor = overBy >= 14 || (numRaises >= 1 && toCall >= 8);
-      const verb = action === 'raise' ? 'Raised' : 'Called';
-      const tags = report.reasonTags.length > 0 ? ` · ${report.reasonTags.join(', ')}` : '';
-      flag = {
-        street: 'preflop',
-        category: 'loose-preflop',
-        severity: isMajor ? 'major' : 'notable',
-        heroAction,
-        headline: `${verb} ${report.handKey} too loose (${report.spotLabel})`,
-        detail: `Top ${report.contextPercentile.toFixed(1)}% vs ≤${report.effectiveTargetVpip}% play target${tags}`,
-        potBefore: state.pot,
-        toCall,
-        boardAtDecision: [],
-      };
-    } else if (action === 'fold' && toCall > 0 && report.contextPercentile <= report.effectiveTargetVpip - 6.0) {
-      const isMajor = report.contextPercentile <= report.effectiveTargetPfr;
-      flag = {
-        street: 'preflop',
-        category: 'tight-preflop',
-        severity: isMajor ? 'major' : 'notable',
-        heroAction,
-        headline: `Folded ${report.handKey} inside range (${report.spotLabel})`,
-        detail: `Top ${report.contextPercentile.toFixed(1)}% vs ≤${report.effectiveTargetVpip}% play target (lean: ${report.recommendedAction})`,
-        potBefore: state.pot,
-        toCall,
-        boardAtDecision: [],
-      };
-    } else if (
-      action === 'call' &&
-      toCall > 0 &&
-      numRaises === 0 &&
-      numLimpers === 0 &&
-      heroPos !== 'SB' &&
-      report.contextPercentile <= report.effectiveTargetPfr - 4.0
-    ) {
-      flag = {
-        street: 'preflop',
-        category: 'passive-preflop',
-        severity: 'notable',
-        heroAction,
-        headline: `Open-limped ${report.handKey} from ${heroPos}`,
-        detail: `Top ${report.contextPercentile.toFixed(1)}% sits well inside your ≤${report.effectiveTargetPfr}% PFR band`,
-        potBefore: state.pot,
-        toCall,
-        boardAtDecision: [],
-      };
-    }
   } else if (state.communityCards.length >= 3) {
     // =========================================================================
-    // POST-FLOP EVALUATION (Flop, Turn, River)
+    // POST-FLOP CONTEXT SNAPSHOT (Flop, Turn, River)
     // =========================================================================
     const activeRanges = state.players
       .filter(p => !p.isHero && p.isActive)
@@ -470,52 +446,6 @@ export function captureHeroDecisionSnapshot(params: {
         nextCardHitPct: report.nextCardHitPct,
         byRiverHitPct: report.byRiverHitPct,
       };
-
-      const streetCap = street.charAt(0).toUpperCase() + street.slice(1);
-
-      if (action === 'call' && toCall > 0 && report.evEdge <= -6.0) {
-        const isMajor = report.evEdge <= -12.0;
-        flag = {
-          street,
-          category: 'neg-ev-call',
-          severity: isMajor ? 'major' : 'notable',
-          heroAction,
-          headline: `Called $${toCall} on ${streetCap} (${report.evEdge.toFixed(1)}% edge)`,
-          detail: `${eq.equity.toFixed(1)}% est. equity vs ${report.requiredEquity.toFixed(1)}% needed (${report.potOddsRatio.toFixed(1)}:1 odds) · ${report.analysis.madeLabel}`,
-          potBefore: state.pot,
-          toCall,
-          boardAtDecision: [...state.communityCards],
-        };
-      } else if (action === 'fold' && toCall > 0 && report.evEdge >= 6.0) {
-        const isMajor = report.evEdge >= 12.0;
-        const drawSuffix =
-          report.analysis.draws.drawLabels.length > 0
-            ? ` + ${report.analysis.draws.drawLabels[0]}`
-            : '';
-        flag = {
-          street,
-          category: 'tight-postflop-fold',
-          severity: isMajor ? 'major' : 'notable',
-          heroAction,
-          headline: `Folded +EV ${streetCap} spot (+${report.evEdge.toFixed(1)}% edge)`,
-          detail: `${eq.equity.toFixed(1)}% est. equity vs ${report.requiredEquity.toFixed(1)}% needed (${report.potOddsRatio.toFixed(1)}:1) · ${report.analysis.madeLabel}${drawSuffix}`,
-          potBefore: state.pot,
-          toCall,
-          boardAtDecision: [...state.communityCards],
-        };
-      } else if (street === 'river' && action === 'call' && state.raisesCount < 4 && eq.equity >= 80.0) {
-        flag = {
-          street: 'river',
-          category: 'missed-river-value',
-          severity: 'notable',
-          heroAction,
-          headline: `${toCall === 0 ? 'Checked back' : 'Flat-called'} River with ${eq.equity.toFixed(0)}% equity`,
-          detail: `${report.analysis.madeLabel} vs ${activeRanges.length} opponent range${activeRanges.length === 1 ? '' : 's'} — strong value bet/raise spot`,
-          potBefore: state.pot,
-          toCall,
-          boardAtDecision: [...state.communityCards],
-        };
-      }
     }
   }
 
@@ -936,6 +866,102 @@ export function toggleHandBookmark(
   }
 
   return prev;
+}
+
+function sameHandIdentity(a: ReviewedHand, b: ReviewedHand): boolean {
+  if (a.handCount !== b.handCount || a.heroPosition !== b.heroPosition || a.finalPot !== b.finalPot) {
+    return false;
+  }
+  if (a.heroCards.length !== b.heroCards.length) return false;
+  for (let i = 0; i < a.heroCards.length; i++) {
+    if (a.heroCards[i].rank !== b.heroCards[i].rank || a.heroCards[i].suit !== b.heroCards[i].suit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recomputeSessionLeakTotals(notableHands: ReviewedHand[]): {
+  totalLeaksFlagged: number;
+  leakCounts: Record<LeakCategory, number>;
+  preflopLeaksByBucket: Record<PositionBucket, number>;
+} {
+  const leakCounts: Record<LeakCategory, number> = {
+    'loose-preflop': 0,
+    'tight-preflop': 0,
+    'passive-preflop': 0,
+    'neg-ev-call': 0,
+    'tight-postflop-fold': 0,
+    'missed-river-value': 0,
+  };
+  const preflopLeaksByBucket: Record<PositionBucket, number> = {
+    early: 0,
+    mid: 0,
+    late: 0,
+    blinds: 0,
+  };
+  let totalLeaksFlagged = 0;
+
+  for (const h of notableHands) {
+    for (const f of h.flags) {
+      if (!isLeakCategory(f.category)) continue;
+      totalLeaksFlagged++;
+      leakCounts[f.category] = (leakCounts[f.category] ?? 0) + 1;
+      if (f.street === 'preflop') {
+        preflopLeaksByBucket[h.heroBucket] = (preflopLeaksByBucket[h.heroBucket] ?? 0) + 1;
+      }
+    }
+  }
+
+  return { totalLeaksFlagged, leakCounts, preflopLeaksByBucket };
+}
+
+/**
+ * Applies LLM-classified leak flags to a hand in SessionReviewState (updating
+ * `notableHands` / `lastCompletedHand` and recomputing aggregate leak counts cleanly).
+ */
+export function applyHandLeaksToSessionReview(
+  prev: SessionReviewState,
+  targetHand: ReviewedHand,
+  flags: DecisionFlag[]
+): SessionReviewState {
+  const existingIdx = prev.notableHands.findIndex(h => sameHandIdentity(h, targetHand));
+  const matchesLast =
+    prev.lastCompletedHand !== null && sameHandIdentity(prev.lastCompletedHand, targetHand);
+
+  if (existingIdx === -1 && !matchesLast) {
+    return prev;
+  }
+
+  const nextNotable = [...prev.notableHands];
+  if (existingIdx !== -1) {
+    const updated: ReviewedHand = { ...nextNotable[existingIdx], flags: [...flags] };
+    if (updated.flags.length > 0 || updated.isBigPot || updated.isBookmarked) {
+      nextNotable[existingIdx] = updated;
+    } else {
+      nextNotable.splice(existingIdx, 1);
+    }
+  } else if (matchesLast && prev.lastCompletedHand && flags.length > 0) {
+    const promoted: ReviewedHand = { ...prev.lastCompletedHand, flags: [...flags] };
+    nextNotable.unshift(promoted);
+    if (nextNotable.length > MAX_NOTABLE_HANDS) {
+      nextNotable.length = MAX_NOTABLE_HANDS;
+    }
+  }
+
+  const nextLast =
+    matchesLast && prev.lastCompletedHand
+      ? { ...prev.lastCompletedHand, flags: [...flags] }
+      : prev.lastCompletedHand;
+
+  const totals = recomputeSessionLeakTotals(nextNotable);
+
+  return {
+    ...prev,
+    ...totals,
+    notableHands: nextNotable,
+    lastCompletedHand: nextLast,
+  };
 }
 
 export interface VpipDriftAlert {

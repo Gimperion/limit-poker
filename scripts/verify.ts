@@ -30,13 +30,18 @@ import {
   evaluateHeroDecision,
   finalizeHandReview,
   toggleHandBookmark,
+  applyHandLeaksToSessionReview,
 } from '../src/poker/handReview.ts';
 import {
   buildHandReviewSystemPrompt,
   buildDecisionTurnPrompt,
   buildFinalWrapUpPrompt,
+  extractLLMLeakFlags,
+  stripLeakTagsBlock,
+  mergeDecisionFlags,
 } from '../src/poker/llmReview.ts';
 import { estimateAllOpponentRanges } from '../src/poker/rangeEstimator.ts';
+import { DEFAULT_SIM_SETTINGS, sanitizeSimSettings } from '../src/poker/simSettings.ts';
 
 function assert(cond: boolean, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -435,7 +440,7 @@ function testLoosePreflopAndReview(): void {
   assert(utgSpringAA.raise >= 0.85, `UTG AA after limping & facing a raise should 3-bet >=85% (got ${(utgSpringAA.raise * 100).toFixed(1)}%)`);
 
   // Hand Review flagging check
-  let st = createInitialState();
+  let st = createInitialState(0);
   st = startHand(st);
   st.players[0].holeCards = [{ rank: 9, suit: 'S' }, { rank: 3, suit: 'H' }];
   st.currentBet = 8;
@@ -458,13 +463,14 @@ function testLoosePreflopAndReview(): void {
     activePlayersBefore: 8,
     playersEnteredBefore: 0,
   });
-  const looseFlag = evaluateHeroDecision({
+  // Rule-based leak flagging is intentionally disabled (leaks are classified by LLM review only)
+  const ruleFlag = evaluateHeroDecision({
     state: st,
     action: 'call',
     heroTargets: DEFAULT_PREFLOP_TARGETS,
     opponentRanges: {},
   });
-  assert(looseFlag !== null && looseFlag.category === 'loose-preflop', `Expected loose-preflop flag for cold-calling UTG raise with 93o`);
+  assert(ruleFlag === null, `Rule-based leak flagging should be disabled (got ${ruleFlag?.category})`);
 
   // Bookmark promotion check (Hero folds, fast-forward completes the hand, then bookmark promotes it)
   st.players[0].isActive = false;
@@ -476,7 +482,7 @@ function testLoosePreflopAndReview(): void {
   assert(rev.notableHands.some(h => h.handCount === completed.handCount && h.isBookmarked), 'Bookmarking lastCompletedHand should add it to notableHands');
 
   // Multi-turn LLM review prompt & spoiler-free snapshot verification
-  let llmSt = createInitialState();
+  let llmSt = createInitialState(0);
   llmSt = startHand(llmSt);
   llmSt.players[0].holeCards = [{ rank: 14, suit: 'S' }, { rank: 13, suit: 'C' }];
   const preRanges = estimateAllOpponentRanges(llmSt);
@@ -543,16 +549,18 @@ function testLoosePreflopAndReview(): void {
     sysPrompt.includes('$4/$8 Fixed-Limit') &&
     sysPrompt.includes('After 25 prior hands') &&
     sysPrompt.includes('VPIP ~24%') &&
-    sysPrompt.includes('Postflop AF ~2.00'),
-    'System prompt should include 4/8 Limit rules and Hero session VPIP & AF entering the hand'
+    sysPrompt.includes('Postflop AF ~2.00') &&
+    sysPrompt.includes('tight-postflop-fold') &&
+    sysPrompt.includes('leak-tags'),
+    'System prompt should include 4/8 Limit rules, Hero session image, and LLM leak taxonomy'
   );
 
   const turn1Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap1!, blindMode: true });
   assert(!turn1Blind.includes('Board:') && turn1Blind.includes('Blind Spot Analysis'), 'Turn 1 blind prompt must have no flop spoilers and hide Hero action');
 
   const turn2Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap2!, blindMode: true, prevSnapshot: snap1! });
-  assert(turn2Blind.includes('Resolution of Turn 1') && turn2Blind.includes('Estimated Preflop Ranges') && turn2Blind.includes('Range-Weighted Equity'),
-    'Turn 2 flop prompt should reveal Turn 1 action and include opponent ranges + postflop equity');
+  assert(turn2Blind.includes('Resolution of Turn 1') && turn2Blind.includes('Estimated Preflop Ranges') && turn2Blind.includes('Quantitative Spot Context (Postflop Math)'),
+    'Turn 2 flop prompt should reveal Turn 1 action and include opponent ranges + postflop context');
 
   const turn2Jump = buildDecisionTurnPrompt({
     hand: reviewedHand,
@@ -563,14 +571,100 @@ function testLoosePreflopAndReview(): void {
   assert(
     turn2Jump.includes('Fast-forwarded directly to Turn 2') &&
     turn2Jump.includes('Prior Action Recap (Skipped Turns)') &&
-    turn2Jump.includes('Estimated Preflop Ranges'),
-    'Fast-forwarding to Turn 2 should recap skipped Turn 1 action and include flop opponent ranges'
+    turn2Jump.includes('Estimated Preflop Ranges') &&
+    turn2Jump.includes('leak-tags'),
+    'Fast-forwarding to Turn 2 should recap skipped Turn 1 action, include flop opponent ranges, and request leak-tags'
   );
 
   const wrapPrompt = buildFinalWrapUpPrompt(reviewedHand, true);
-  assert(wrapPrompt.includes('Final Outcome & Wrap-Up'), 'Final wrap-up prompt should summarize hand outcome');
+  assert(wrapPrompt.includes('Final Outcome & Wrap-Up') && wrapPrompt.includes('leak-tags'), 'Final wrap-up prompt should summarize hand outcome and request leak-tags');
+
+  // Verify LLM leak tag extraction, allow-list filtering, stripping, merging & session state sync
+  const mockLlmReply = [
+    'Good analysis prose here.',
+    '',
+    '```leak-tags',
+    JSON.stringify([
+      {
+        street: 'flop',
+        category: 'neg-ev-call',
+        severity: 'major',
+        headline: 'Called flop raise without odds',
+        detail: 'Villain raised into 3 players narrowing range to two pair+.',
+      },
+      {
+        street: 'turn',
+        category: 'not-a-real-category',
+        severity: 'major',
+        headline: 'Should be rejected',
+        detail: 'Invalid taxonomy key',
+      },
+    ]),
+    '```',
+  ].join('\n');
+
+  const extracted = extractLLMLeakFlags(mockLlmReply, reviewedHand);
+  assert(extracted.found && extracted.flags.length === 1, `Expected 1 valid LLM leak flag, got ${extracted.flags.length}`);
+  assert(extracted.flags[0].category === 'neg-ev-call' && extracted.flags[0].severity === 'major' && extracted.flags[0].source === 'llm', 'Extracted LLM leak flag metadata mismatch');
+  assert(!stripLeakTagsBlock(mockLlmReply).includes('leak-tags'), 'stripLeakTagsBlock must remove fenced leak-tags JSON');
+
+  const mergedFlags = mergeDecisionFlags(extracted.flags, [
+    { ...extracted.flags[0], severity: 'notable' },
+    { ...extracted.flags[0], street: 'river', category: 'missed-river-value', severity: 'notable' },
+  ]);
+  assert(mergedFlags.length === 2, `Expected 2 merged flags, got ${mergedFlags.length}`);
+
+  const syncedReview = applyHandLeaksToSessionReview(llmRev, reviewedHand, extracted.flags);
+  assert(syncedReview.totalLeaksFlagged === 1 && syncedReview.leakCounts['neg-ev-call'] === 1, 'applyHandLeaksToSessionReview should update aggregate leak counts');
+  assert(syncedReview.notableHands.some(h => h.handCount === reviewedHand.handCount && h.flags.length === 1), 'Hand with LLM leaks should be promoted to notableHands');
+
+  const clearedReview = applyHandLeaksToSessionReview(syncedReview, reviewedHand, []);
+  assert(clearedReview.totalLeaksFlagged === 0 && clearedReview.leakCounts['neg-ev-call'] === 0, 'Clearing LLM leaks should reset aggregate counts cleanly');
 
   console.log(`[PASS] Loose Preflop Quirks, Rare EP Limp-Reraises (UTG AA trap ${(utgOpenAA.call * 100).toFixed(0)}% → 3-bet ${(utgSpringAA.raise * 100).toFixed(0)}%), Session Review & Multi-Turn LLM Prompts verified.`);
+}
+
+// =========================================================================
+// 7. Random Hero Starting Position & Sim Settings Sanitization Checks
+// =========================================================================
+function testRandomStartAndSettings(): void {
+  const seenBtn = new Set<number>();
+  for (let i = 0; i < 200; i++) {
+    const s = createInitialState();
+    assert(Number.isInteger(s.btnIndex) && s.btnIndex >= 0 && s.btnIndex < 8, `Invalid btnIndex: ${s.btnIndex}`);
+    assert(s.sbIndex === (s.btnIndex + 1) % 8, 'sbIndex must follow btnIndex');
+    assert(s.bbIndex === (s.btnIndex + 2) % 8, 'bbIndex must follow sbIndex');
+    seenBtn.add(s.btnIndex);
+  }
+  assert(seenBtn.size === 8, `Expected all 8 random starting positions over 200 draws, saw ${seenBtn.size}`);
+
+  const clean = sanitizeSimSettings({
+    speed: 350,
+    historyAwarenessScale: 1.25,
+    autoFastForwardOnFold: true,
+    autoNextHand: true,
+    autoNextHandDelayMs: 1500,
+    autoPlayHero: false,
+    debugMode: true,
+    sidebarCollapsed: true,
+  });
+  assert(clean.speed === 350 && clean.historyAwarenessScale === 1.25, 'Valid numeric settings should be preserved');
+  assert(clean.autoNextHand && clean.autoNextHandDelayMs === 1500 && clean.autoFastForwardOnFold, 'Valid auto settings should be preserved');
+
+  const clamped = sanitizeSimSettings({
+    speed: 99999,
+    historyAwarenessScale: -5,
+    autoNextHand: 'yes',
+    autoNextHandDelayMs: Number.NaN,
+    debugMode: 1,
+  });
+  assert(clamped.speed === 2000, `Expected clamped speed=2000, got ${clamped.speed}`);
+  assert(clamped.historyAwarenessScale === 0, `Expected clamped historyAwarenessScale=0, got ${clamped.historyAwarenessScale}`);
+  assert(clamped.autoNextHand === DEFAULT_SIM_SETTINGS.autoNextHand, 'Non-boolean autoNextHand should fall back to default');
+  assert(clamped.autoNextHandDelayMs === DEFAULT_SIM_SETTINGS.autoNextHandDelayMs, 'NaN delay should fall back to default');
+  assert(clamped.debugMode === DEFAULT_SIM_SETTINGS.debugMode, 'Non-boolean debugMode should fall back to default');
+
+  console.log('[PASS] Random Hero starting position (8/8 seats covered) & SimSettings validation verified.');
 }
 
 testFastEvaluator();
@@ -579,3 +673,4 @@ testPreflopModel();
 testRangeAndEquity();
 testFullSimulation();
 testLoosePreflopAndReview();
+testRandomStartAndSettings();
