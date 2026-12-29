@@ -579,8 +579,11 @@ function testLoosePreflopAndReview(): void {
     sysPrompt.includes('VPIP ~24%') &&
     sysPrompt.includes('Postflop AF ~2.00') &&
     sysPrompt.includes('tight-postflop-fold') &&
+    sysPrompt.includes('poor-postflop-bet-raise') &&
+    sysPrompt.includes('passive-postflop') &&
+    sysPrompt.includes('neg-ev-bluff') &&
     sysPrompt.includes('leak-tags'),
-    'System prompt should include 4/8 Limit rules, Hero session image, and LLM leak taxonomy'
+    'System prompt should include 4/8 Limit rules, Hero session image, and full LLM leak taxonomy'
   );
 
   const turn1Blind = buildDecisionTurnPrompt({ hand: reviewedHand, snapshot: snap1!, blindMode: true });
@@ -622,6 +625,13 @@ function testLoosePreflopAndReview(): void {
       },
       {
         street: 'turn',
+        category: 'poor-postflop-bet-raise',
+        severity: 'major',
+        headline: 'Raised turn into strong villain range',
+        detail: 'Raising isolates Hero against two pair+ and folds out worse.',
+      },
+      {
+        street: 'turn',
         category: 'not-a-real-category',
         severity: 'major',
         headline: 'Should be rejected',
@@ -632,22 +642,33 @@ function testLoosePreflopAndReview(): void {
   ].join('\n');
 
   const extracted = extractLLMLeakFlags(mockLlmReply, reviewedHand);
-  assert(extracted.found && extracted.flags.length === 1, `Expected 1 valid LLM leak flag, got ${extracted.flags.length}`);
+  assert(extracted.found && extracted.flags.length === 2, `Expected 2 valid LLM leak flags, got ${extracted.flags.length}`);
   assert(extracted.flags[0].category === 'neg-ev-call' && extracted.flags[0].severity === 'major' && extracted.flags[0].source === 'llm', 'Extracted LLM leak flag metadata mismatch');
+  assert(extracted.flags[1].category === 'poor-postflop-bet-raise' && extracted.flags[1].street === 'turn', 'Expected poor-postflop-bet-raise flag on turn');
   assert(!stripLeakTagsBlock(mockLlmReply).includes('leak-tags'), 'stripLeakTagsBlock must remove fenced leak-tags JSON');
 
   const mergedFlags = mergeDecisionFlags(extracted.flags, [
     { ...extracted.flags[0], severity: 'notable' },
     { ...extracted.flags[0], street: 'river', category: 'missed-river-value', severity: 'notable' },
   ]);
-  assert(mergedFlags.length === 2, `Expected 2 merged flags, got ${mergedFlags.length}`);
+  assert(mergedFlags.length === 3, `Expected 3 merged flags, got ${mergedFlags.length}`);
 
   const syncedReview = applyHandLeaksToSessionReview(llmRev, reviewedHand, extracted.flags);
-  assert(syncedReview.totalLeaksFlagged === 1 && syncedReview.leakCounts['neg-ev-call'] === 1, 'applyHandLeaksToSessionReview should update aggregate leak counts');
-  assert(syncedReview.notableHands.some(h => h.handCount === reviewedHand.handCount && h.flags.length === 1), 'Hand with LLM leaks should be promoted to notableHands');
+  assert(
+    syncedReview.totalLeaksFlagged === 2 &&
+    syncedReview.leakCounts['neg-ev-call'] === 1 &&
+    syncedReview.leakCounts['poor-postflop-bet-raise'] === 1,
+    'applyHandLeaksToSessionReview should update aggregate leak counts'
+  );
+  assert(syncedReview.notableHands.some(h => h.handCount === reviewedHand.handCount && h.flags.length === 2), 'Hand with LLM leaks should be promoted to notableHands');
 
   const clearedReview = applyHandLeaksToSessionReview(syncedReview, reviewedHand, []);
-  assert(clearedReview.totalLeaksFlagged === 0 && clearedReview.leakCounts['neg-ev-call'] === 0, 'Clearing LLM leaks should reset aggregate counts cleanly');
+  assert(
+    clearedReview.totalLeaksFlagged === 0 &&
+    clearedReview.leakCounts['neg-ev-call'] === 0 &&
+    clearedReview.leakCounts['poor-postflop-bet-raise'] === 0,
+    'Clearing LLM leaks should reset aggregate counts cleanly'
+  );
 
   console.log(`[PASS] Loose Preflop Quirks, Rare EP Limp-Reraises (UTG AA trap ${(utgOpenAA.call * 100).toFixed(0)}% → 3-bet ${(utgSpringAA.raise * 100).toFixed(0)}%), Session Review & Multi-Turn LLM Prompts verified.`);
 }

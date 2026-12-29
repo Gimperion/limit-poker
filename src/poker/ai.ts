@@ -27,6 +27,12 @@ export interface AIProfile {
   positionInelastic?: boolean; // Plays much the same preflop range from every seat (common in live games)
 }
 
+/**
+ * Fixed named archetype presets used ONLY as deterministic test fixtures in
+ * `scripts/verify.ts` (and `AI_PROFILES[5]` as a type-safety placeholder on Hero's seat).
+ * Live AI opponents are NEVER seated from this array — they are randomly generated
+ * from `STYLE_RANGES` + `POSITION_INELASTIC_CHANCE` in `getRandomAIProfile()` below.
+ */
 export const AI_PROFILES: AIProfile[] = [
   {
     name: 'Shark Sam',
@@ -42,13 +48,14 @@ export const AI_PROFILES: AIProfile[] = [
   {
     name: 'Maniac Mike',
     style: 'LAG',
-    isPositionAware: false,
+    isPositionAware: true,
     baseChenThreshold: 3.0,
     raiseChenThreshold: 6.2,
     randomnessFactor: 1.4,
     postFlopAggression: 0.90,
     historyAwareness: 0.20,
     preflopQuirk: 'wild-card',
+    positionInelastic: true,
   },
   {
     name: 'Calling Station Carl',
@@ -108,9 +115,10 @@ export const AI_PROFILES: AIProfile[] = [
 ];
 
 // How often a generated player of each style barely adjusts preflop for position.
-// LP and LAG are already fully position-blind (isPositionAware: false); good TAGs always adjust.
+// LP is already fully position-blind (isPositionAware: false); good TAGs always adjust.
 const POSITION_INELASTIC_CHANCE: Partial<Record<AIProfile['style'], number>> = {
-  TP: 0.70,
+  LAG: 0.75,
+  TP: 0.60,
   NIT: 0.50,
   STANDARD: 0.35,
 };
@@ -768,12 +776,12 @@ export function makeAIDecision(params: {
   if (street === 'preflop') {
     const preflopProfile: AIProfile = tilt > 0
       ? {
-          ...profile,
-          baseChenThreshold: Math.max(1.5, profile.baseChenThreshold - tilt * 2.2),
-          raiseChenThreshold: Math.max(4.5, profile.raiseChenThreshold - tilt * 2.6),
-          randomnessFactor: profile.randomnessFactor + tilt * 0.35,
-          historyAwareness: profile.historyAwareness * (1 - tilt * 0.5),
-        }
+        ...profile,
+        baseChenThreshold: Math.max(1.5, profile.baseChenThreshold - tilt * 2.2),
+        raiseChenThreshold: Math.max(4.5, profile.raiseChenThreshold - tilt * 2.6),
+        randomnessFactor: profile.randomnessFactor + tilt * 0.35,
+        historyAwareness: profile.historyAwareness * (1 - tilt * 0.5),
+      }
       : profile;
 
     const { limpersBefore, playersEnteredBefore } = inferPreflopContextFromState(
@@ -884,21 +892,27 @@ interface StyleRanges {
   historyAwareness: { min: number; max: number };
 }
 
+/**
+ * Live-table opponent generator ranges used by `getRandomAIProfile()`.
+ * Edit these ranges (and `POSITION_INELASTIC_CHANCE` above) to change the AI
+ * opponents you actually play against — `AI_PROFILES` at the top of this file
+ * is only for tests/simulations.
+ */
 export const STYLE_RANGES: Record<AIProfile['style'], StyleRanges> = {
   STANDARD: {
     isPositionAware: true,
-    baseChenThreshold: { min: 2.5, max: 5.0 },
-    raiseChenThreshold: { min: 6.5, max: 9.0 },
+    baseChenThreshold: { min: 2.8, max: 5.0 },
+    raiseChenThreshold: { min: 7.0, max: 9.0 },
     randomnessFactor: { min: 0.5, max: 1.2 },
     postFlopAggression: { min: 0.35, max: 0.60 },
     historyAwareness: { min: 0.30, max: 0.50 },
   },
   TAG: {
     isPositionAware: true,
-    baseChenThreshold: { min: 4.2, max: 5.7 },
-    raiseChenThreshold: { min: 7.0, max: 9.0 },
+    baseChenThreshold: { min: 4.5, max: 5.7 },
+    raiseChenThreshold: { min: 7.0, max: 8.5 },
     randomnessFactor: { min: 0.3, max: 0.8 },
-    postFlopAggression: { min: 0.65, max: 0.88 },
+    postFlopAggression: { min: 0.65, max: 0.90 },
     historyAwareness: { min: 0.65, max: 0.95 },
   },
   TP: {
@@ -918,7 +932,7 @@ export const STYLE_RANGES: Record<AIProfile['style'], StyleRanges> = {
     historyAwareness: { min: 0.10, max: 0.25 },
   },
   LAG: {
-    isPositionAware: false,
+    isPositionAware: true,
     baseChenThreshold: { min: 2.0, max: 4.0 },
     raiseChenThreshold: { min: 4.8, max: 6.6 },
     randomnessFactor: { min: 0.8, max: 1.5 },
@@ -928,10 +942,10 @@ export const STYLE_RANGES: Record<AIProfile['style'], StyleRanges> = {
   NIT: {
     isPositionAware: true,
     baseChenThreshold: { min: 6.8, max: 8.5 },
-    raiseChenThreshold: { min: 8.8, max: 10.8 },
+    raiseChenThreshold: { min: 9.0, max: 10.8 },
     randomnessFactor: { min: 0.2, max: 0.6 },
-    postFlopAggression: { min: 0.25, max: 0.55 },
-    historyAwareness: { min: 0.40, max: 0.9 },
+    postFlopAggression: { min: 0.30, max: 0.60 },
+    historyAwareness: { min: 0.40, max: 0.80 },
   },
 };
 
@@ -939,15 +953,15 @@ export function getRandomAIProfile(name?: string): AIProfile {
   const roll = Math.random() * 100;
   let style: AIProfile['style'];
 
-  if (roll < 40) {
+  if (roll < 45) {
     style = 'STANDARD';
   } else if (roll < 60) {
     style = 'LP';
-  } else if (roll < 70) {
+  } else if (roll < 73) {
     style = 'TP';
-  } else if (roll < 80) {
+  } else if (roll < 86) {
     style = 'TAG';
-  } else if (roll < 90) {
+  } else if (roll < 94) {
     style = 'NIT';
   } else {
     style = 'LAG';

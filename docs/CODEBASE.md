@@ -90,7 +90,9 @@ scripts/
 ## 5. Current AI System (`src/poker/ai.ts`)
 
 ### Archetypes & Table Distribution (`getRandomAIProfile`)
-Each AI seat samples parameters uniformly from `STYLE_RANGES`:
+Each live AI seat is randomly generated via `getRandomAIProfile()` by sampling parameters uniformly from `STYLE_RANGES` (plus rolling `preflopQuirk`, `tiltProne`, and `positionInelastic` from `POSITION_INELASTIC_CHANCE`).
+
+> **Note (`AI_PROFILES` vs `STYLE_RANGES`):** The named presets in `AI_PROFILES` (`Maniac Mike`, `Shark Sam`, etc.) are **not** used for live opponents — they are only deterministic fixtures for `scripts/verify.ts` (plus `AI_PROFILES[5]` as a placeholder on Hero's seat). To tune live-table opponents, edit `STYLE_RANGES` and `POSITION_INELASTIC_CHANCE` in `src/poker/ai.ts`.
 
 | Style | Weight | Position Aware | Base Chen | Raise Chen | Postflop Agg | History Awareness |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |

@@ -15,6 +15,9 @@ export type LeakCategory =
   | 'passive-preflop'
   | 'neg-ev-call'
   | 'tight-postflop-fold'
+  | 'poor-postflop-bet-raise'
+  | 'neg-ev-bluff'
+  | 'passive-postflop'
   | 'missed-river-value';
 
 export const LEAK_CATEGORIES: readonly LeakCategory[] = [
@@ -23,6 +26,9 @@ export const LEAK_CATEGORIES: readonly LeakCategory[] = [
   'passive-preflop',
   'neg-ev-call',
   'tight-postflop-fold',
+  'poor-postflop-bet-raise',
+  'neg-ev-bluff',
+  'passive-postflop',
   'missed-river-value',
 ] as const;
 
@@ -32,6 +38,9 @@ export const LEAK_LABELS: Record<LeakCategory, string> = {
   'passive-preflop': 'Open-Limped Raising Hand',
   'neg-ev-call': '-EV Postflop Call',
   'tight-postflop-fold': 'Folded +EV Spot',
+  'poor-postflop-bet-raise': 'Poor Postflop Bet/Raise',
+  'neg-ev-bluff': '-EV Postflop Bluff',
+  'passive-postflop': 'Too Passive Postflop',
   'missed-river-value': 'Missed River Value',
 };
 
@@ -41,6 +50,9 @@ export const LEAK_DESCRIPTIONS: Record<LeakCategory, string> = {
   'passive-preflop': 'Open-limped or flat-called preflop with a hand that strongly merits raising for value/isolation.',
   'neg-ev-call': 'Called a postflop bet or raise without sufficient equity/implied odds against villain’s street-narrowed range.',
   'tight-postflop-fold': 'Folded a clearly +EV postflop spot where Hero still has enough equity/outs against villain’s actual betting-narrowed range.',
+  'poor-postflop-bet-raise': 'Bet, raised, re-raised, or capped postflop into a stronger villain range, overplayed/value-owned a medium hand, or raised a draw without equity/fold-equity edge when checking, calling, or folding was higher EV.',
+  'neg-ev-bluff': 'Fired a pure bluff or low-equity semi-bluff into a large Fixed-Limit pot, multi-way field, or calling-station range without sufficient fold equity.',
+  'passive-postflop': 'Checked or flat-called on the flop or turn with a strong/vulnerable hand or high-equity draw that clearly merited betting or raising for value, protection, or equity.',
   'missed-river-value': 'Checked back or flat-called the river with a strong hand that clearly merited a thin/value bet or raise.',
 };
 
@@ -241,18 +253,25 @@ export interface SessionReviewState {
 
 const MAX_NOTABLE_HANDS = 60;
 
+function createEmptyLeakCounts(): Record<LeakCategory, number> {
+  return {
+    'loose-preflop': 0,
+    'tight-preflop': 0,
+    'passive-preflop': 0,
+    'neg-ev-call': 0,
+    'tight-postflop-fold': 0,
+    'poor-postflop-bet-raise': 0,
+    'neg-ev-bluff': 0,
+    'passive-postflop': 0,
+    'missed-river-value': 0,
+  };
+}
+
 export function createEmptySessionReview(): SessionReviewState {
   return {
     totalDecisionsEvaluated: 0,
     totalLeaksFlagged: 0,
-    leakCounts: {
-      'loose-preflop': 0,
-      'tight-preflop': 0,
-      'passive-preflop': 0,
-      'neg-ev-call': 0,
-      'tight-postflop-fold': 0,
-      'missed-river-value': 0,
-    },
+    leakCounts: createEmptyLeakCounts(),
     preflopLeaksByBucket: {
       early: 0,
       mid: 0,
@@ -886,14 +905,7 @@ function recomputeSessionLeakTotals(notableHands: ReviewedHand[]): {
   leakCounts: Record<LeakCategory, number>;
   preflopLeaksByBucket: Record<PositionBucket, number>;
 } {
-  const leakCounts: Record<LeakCategory, number> = {
-    'loose-preflop': 0,
-    'tight-preflop': 0,
-    'passive-preflop': 0,
-    'neg-ev-call': 0,
-    'tight-postflop-fold': 0,
-    'missed-river-value': 0,
-  };
+  const leakCounts = createEmptyLeakCounts();
   const preflopLeaksByBucket: Record<PositionBucket, number> = {
     early: 0,
     mid: 0,

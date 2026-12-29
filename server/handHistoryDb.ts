@@ -19,6 +19,9 @@ const VALID_LEAK_CATEGORIES = new Set([
   'passive-preflop',
   'neg-ev-call',
   'tight-postflop-fold',
+  'poor-postflop-bet-raise',
+  'neg-ev-bluff',
+  'passive-postflop',
   'missed-river-value',
 ]);
 const VALID_HERO_ACTIONS = new Set(['fold', 'check', 'call', 'bet', 'raise']);
