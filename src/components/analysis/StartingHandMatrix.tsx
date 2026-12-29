@@ -9,9 +9,17 @@ interface StartingHandMatrixProps {
   onSelect: (key: string) => void;
 }
 
+function formatCellAvg(val: number): string {
+  const abs = Math.abs(val);
+  if (abs >= 10) return `${val > 0 ? '+' : '-'}${Math.round(abs)}`;
+  const body = abs.toFixed(1).replace(/\.0$/, '');
+  if (body === '0') return '0';
+  return `${val > 0 ? '+' : '-'}${body}`;
+}
+
 function describe(key: string, s: LineStats | undefined): string {
   if (!s) return `${key} · not dealt yet`;
-  return `${key} · dealt ${s.hands}× · ${formatMoney(s.net)} · ${s.bbPer100.toFixed(0)} BB/100 · VPIP ${s.vpip.toFixed(0)}%`;
+  return `${key} · dealt ${s.hands}× · ${formatMoney(s.avgNet)}/hand · ${s.bbPer100.toFixed(0)} BB/100 · VPIP ${s.vpip.toFixed(0)}%`;
 }
 
 export const StartingHandMatrix: React.FC<StartingHandMatrixProps> = ({
@@ -20,14 +28,14 @@ export const StartingHandMatrix: React.FC<StartingHandMatrixProps> = ({
   onSelect,
 }) => {
   const [hovered, setHovered] = useState<string | null>(null);
-  const maxAbs = Math.max(1, ...Array.from(statsByKey.values(), s => Math.abs(s.net)));
+  const maxAbs = Math.max(0.01, ...Array.from(statsByKey.values(), s => Math.abs(s.avgNet)));
 
   const background = (s: LineStats | undefined) => {
     if (!s) return undefined;
-    if (s.net === 0) return '#383838';
+    if (s.avgNet === 0) return '#383838';
     // Square root keeps small results visible next to one huge pot.
-    const alpha = 0.18 + 0.62 * Math.sqrt(Math.abs(s.net) / maxAbs);
-    return s.net > 0 ? `rgba(16, 185, 129, ${alpha})` : `rgba(244, 63, 94, ${alpha})`;
+    const alpha = 0.18 + 0.62 * Math.sqrt(Math.abs(s.avgNet) / maxAbs);
+    return s.avgNet > 0 ? `rgba(16, 185, 129, ${alpha})` : `rgba(244, 63, 94, ${alpha})`;
   };
 
   const readoutKey = hovered ?? selectedKey;
@@ -57,7 +65,7 @@ export const StartingHandMatrix: React.FC<StartingHandMatrixProps> = ({
                 onClick={() => onSelect(key)}
               >
                 <span>{key}</span>
-                {s && <small>{formatMoney(Math.round(s.net)).replace('$', '')}</small>}
+                {s && <small>{formatCellAvg(s.avgNet)}</small>}
               </button>
             );
           })

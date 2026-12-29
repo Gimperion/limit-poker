@@ -844,16 +844,16 @@ interface StyleRanges {
 export const STYLE_RANGES: Record<AIProfile['style'], StyleRanges> = {
   STANDARD: {
     isPositionAware: true,
-    baseChenThreshold: { min: 2.7, max: 5.0 },
-    raiseChenThreshold: { min: 5.8, max: 8.0 },
+    baseChenThreshold: { min: 2.5, max: 5.0 },
+    raiseChenThreshold: { min: 6.5, max: 9.0 },
     randomnessFactor: { min: 0.5, max: 1.2 },
-    postFlopAggression: { min: 0.35, max: 0.65 },
+    postFlopAggression: { min: 0.35, max: 0.60 },
     historyAwareness: { min: 0.30, max: 0.50 },
   },
   TAG: {
     isPositionAware: true,
     baseChenThreshold: { min: 4.2, max: 5.7 },
-    raiseChenThreshold: { min: 7.2, max: 9.0 },
+    raiseChenThreshold: { min: 7.0, max: 9.0 },
     randomnessFactor: { min: 0.3, max: 0.8 },
     postFlopAggression: { min: 0.65, max: 0.88 },
     historyAwareness: { min: 0.65, max: 0.95 },

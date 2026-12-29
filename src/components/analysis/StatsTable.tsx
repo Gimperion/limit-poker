@@ -12,7 +12,7 @@ const COLUMNS: {
   render: (s: LineStats) => React.ReactNode;
 }[] = [
   { id: 'hands', label: 'Hands', help: 'Hands dealt', render: s => s.hands },
-  { id: 'net', label: 'Net', help: 'Total won or lost', render: s => <span className={signClass(s.net)}>{formatMoney(s.net)}</span> },
+  { id: 'avgNet', label: 'Avg/Hand', help: 'Average won or lost per hand', render: s => <span className={signClass(s.avgNet)}>{formatMoney(s.avgNet)}</span> },
   { id: 'bbPer100', label: 'BB/100', help: 'Big bets ($8) won per 100 hands', render: s => <span className={signClass(s.bbPer100)}>{s.bbPer100.toFixed(1)}</span> },
   { id: 'vpip', label: 'VPIP', help: 'Voluntarily put money in preflop', render: s => pctText(s.vpip) },
   { id: 'pfr', label: 'PFR', help: 'Raised preflop', render: s => pctText(s.pfr) },

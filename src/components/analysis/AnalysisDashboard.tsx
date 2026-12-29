@@ -41,27 +41,29 @@ function sessionLabel(id: string, first: AnalysisHand, currentSessionId: string)
   });
 }
 
-/** Net result per position as bars diverging from zero. */
+/** Net result per hand per position as bars diverging from zero. */
 const PositionBars: React.FC<{ rows: StatsRow[]; onSelect: (key: string) => void }> = ({ rows, onSelect }) => {
-  const maxAbs = Math.max(1, ...rows.map(r => Math.abs(r.stats.net)));
+  const maxAbs = Math.max(0.01, ...rows.map(r => Math.abs(r.stats.avgNet)));
   return (
     <section className="an-card">
       <div className="an-card-head">
-        <h3>Profit / loss by position</h3>
+        <h3>Avg profit / loss per hand by position</h3>
         <span className="an-muted">Click a position to see its starting hands</span>
       </div>
       {rows.map(r => (
         <button key={r.key} type="button" className="an-bar-row" onClick={() => onSelect(r.key)}>
           <span>{r.label}</span>
           <span className="an-bar-track">
-            {r.stats.net !== 0 && (
+            {r.stats.avgNet !== 0 && (
               <i
-                className={r.stats.net > 0 ? 'plus' : 'minus'}
-                style={{ width: `${(Math.abs(r.stats.net) / maxAbs) * 50}%` }}
+                className={r.stats.avgNet > 0 ? 'plus' : 'minus'}
+                style={{ width: `${(Math.abs(r.stats.avgNet) / maxAbs) * 50}%` }}
               />
             )}
           </span>
-          <strong className={signClass(r.stats.net)}>{formatMoney(r.stats.net)}</strong>
+          <strong className={signClass(r.stats.avgNet)}>
+            {r.stats.hands === 0 ? '–' : formatMoney(r.stats.avgNet)}
+          </strong>
         </button>
       ))}
     </section>
@@ -133,7 +135,7 @@ export const AnalysisDashboard: React.FC<{ currentSessionId: string; onClose: ()
     [hands, position]
   );
   const handRows = useMemo(
-    () => handTypeRows(atPosition).sort((a, b) => b.stats.net - a.stats.net),
+    () => handTypeRows(atPosition).sort((a, b) => b.stats.avgNet - a.stats.avgNet),
     [atPosition]
   );
   const statsByKey = useMemo(() => new Map(handRows.map(r => [r.key, r.stats])), [handRows]);
@@ -217,7 +219,7 @@ export const AnalysisDashboard: React.FC<{ currentSessionId: string; onClose: ()
         <div className="an-split">
           <section className="an-card">
             <div className="an-card-head">
-              <h3>Won / lost by starting hand{position === 'all' ? '' : ` · ${position}`}</h3>
+              <h3>Avg won / lost per hand by starting hand{position === 'all' ? '' : ` · ${position}`}</h3>
             </div>
             <StartingHandMatrix statsByKey={statsByKey} selectedKey={handKey} onSelect={setHandKey} />
           </section>
@@ -227,8 +229,8 @@ export const AnalysisDashboard: React.FC<{ currentSessionId: string; onClose: ()
                 <div className="an-card-head">
                   <h3>
                     {handKey}{' '}
-                    <span className={signClass(computeStats(selectedHands).net)}>
-                      {formatMoney(computeStats(selectedHands).net)}
+                    <span className={signClass(computeStats(selectedHands).avgNet)}>
+                      {formatMoney(computeStats(selectedHands).avgNet)}/hand
                     </span>
                   </h3>
                   <span className="an-muted">
@@ -241,7 +243,7 @@ export const AnalysisDashboard: React.FC<{ currentSessionId: string; onClose: ()
                     .map(r => (
                       <span key={r.key}>
                         {r.label} ×{r.stats.hands}{' '}
-                        <strong className={signClass(r.stats.net)}>{formatMoney(r.stats.net)}</strong>
+                        <strong className={signClass(r.stats.avgNet)}>{formatMoney(r.stats.avgNet)}</strong>
                       </span>
                     ))}
                 </div>

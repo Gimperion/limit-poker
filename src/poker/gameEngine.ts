@@ -773,6 +773,14 @@ function advanceStreet(state: GameState): GameState {
   return nextState;
 }
 
+const RAKE_CAP = 5;
+const RAKE_INCREMENT = 10; // $1 per full $10 in the pot (10%), capped at $5, No Flop No Drop
+
+export function calculateRake(pot: number, sawFlop: boolean): number {
+  if (!sawFlop || pot < RAKE_INCREMENT) return 0;
+  return Math.min(Math.floor(pot / RAKE_INCREMENT), RAKE_CAP);
+}
+
 // End hand early because everyone except one folded
 function endHandEarly(state: GameState): GameState {
   const nextState: GameState = {
@@ -787,10 +795,7 @@ function endHandEarly(state: GameState): GameState {
   const history = nextState.handHistory;
 
   // Calculate Rake: "No Flop No Drop" rule
-  let rakeAmount = 0;
-  if (nextState.currentStreet !== 'preflop') {
-    rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0);
-  }
+  const rakeAmount = calculateRake(nextState.pot, nextState.currentStreet !== 'preflop');
 
   const netPot = nextState.pot - rakeAmount;
   winner.chips += netPot;
@@ -859,7 +864,7 @@ function runShowdown(state: GameState): GameState {
     }
   }
 
-  const rakeAmount = Math.min(Math.round(nextState.pot * 0.1 * 10) / 10, 4.0);
+  const rakeAmount = calculateRake(nextState.pot, nextState.currentStreet !== 'preflop');
   const netPot = nextState.pot - rakeAmount;
   const share = Math.round((netPot / winners.length) * 100) / 100;
 

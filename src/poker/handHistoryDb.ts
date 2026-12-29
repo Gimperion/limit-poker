@@ -288,7 +288,11 @@ export async function saveHandToDb(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.error(`[handHistoryDb] Failed to save hand #${payload.handNumber} (${res.status}):`, errText);
+      return null;
+    }
     const data = (await res.json()) as { id?: number; totalAllHands?: number };
     if (typeof data.id === 'number' && typeof data.totalAllHands === 'number') {
       return { id: data.id, totalAllHands: data.totalAllHands };

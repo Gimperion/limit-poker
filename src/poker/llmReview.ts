@@ -56,7 +56,11 @@ export function createSavedLLMReview(
 export function getHandReviewKey(hand: ReviewedHand): string {
   const cards = hand.heroCards.map(c => `${c.rank}${c.suit}`).join('');
   const board = hand.finalBoard.map(c => `${c.rank}${c.suit}`).join('');
-  return `h${hand.handCount}-${hand.heroPosition}-${cards}-${board}-${hand.finalPot}`;
+  const roundedPot = Math.round(hand.finalPot * 100) / 100;
+  const potToken = Number.isInteger(roundedPot)
+    ? String(roundedPot)
+    : String(roundedPot).replace('.', '_');
+  return `h${hand.handCount}-${hand.heroPosition}-${cards}-${board}-${potToken}`;
 }
 
 export interface OpenRouterStatus {

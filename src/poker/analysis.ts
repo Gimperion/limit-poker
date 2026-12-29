@@ -46,6 +46,7 @@ export interface AnalysisHand {
 export interface LineStats {
   hands: number;
   net: number;
+  avgNet: number;
   bbPer100: number;
   rakePaid: number;
   vpip: number;
@@ -108,6 +109,7 @@ export function computeStats(hands: AnalysisHand[]): LineStats {
   return {
     hands: n,
     net: toCents(net),
+    avgNet: n > 0 ? toCents(net / n) : 0,
     bbPer100: n > 0 ? (net / BIG_BET / n) * 100 : 0,
     rakePaid: toCents(rakePaid),
     vpip: pct(vpip, n) ?? 0,
