@@ -54,6 +54,14 @@ scripts/
 
 ---
 
+### Hand Analysis dashboard (header **Analysis** button)
+- `src/poker/analysis.ts` — pure stat aggregation (by position, starting hand, session; cumulative profit).
+- `src/components/analysis/` — modal, profit chart, 13×13 hand matrix, stats table, hand drill-down.
+- Data comes from `GET /api/hands/analysis` (`listAnalysisHands` in `server/handHistoryDb.ts`), one compact row per saved hand.
+- `reached_showdown` in SQLite is table-wide; Hero's showdown also requires Hero to still be active.
+
+---
+
 ## 4. State Flow & Core Data Structures
 
 ### State Ownership (`src/App.tsx`)

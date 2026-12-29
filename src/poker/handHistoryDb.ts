@@ -2,6 +2,7 @@ import type { Card } from './deck';
 import { cardToString } from './deck';
 import type { ActionEvent, GameState, PositionName } from './gameEngine';
 import { getSeatPosition } from './gameEngine';
+import type { AnalysisHand } from './analysis';
 import type { DecisionFlag, LeakCategory, ReviewedHand } from './handReview';
 import { getHandReviewKey } from './llmReview';
 import { getCanonicalHandKey } from './preflopModel';
@@ -318,6 +319,17 @@ export async function fetchHandsFromDb(
     });
     if (!res.ok) return null;
     return (await res.json()) as HandDbListResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAnalysisHands(): Promise<AnalysisHand[] | null> {
+  try {
+    const res = await fetch('/api/hands/analysis', { method: 'GET', cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { hands?: AnalysisHand[] };
+    return Array.isArray(data.hands) ? data.hands : null;
   } catch {
     return null;
   }

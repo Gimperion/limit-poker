@@ -8,6 +8,7 @@ import {
   deleteHandById,
   exportHands,
   getHandById,
+  listAnalysisHands,
   listHands,
   saveHandRecord,
   setHandBookmark,
@@ -19,7 +20,7 @@ import type { SaveHandInput } from './server/handHistoryDb';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB strict request body cap
 const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
 const MODEL_SLUG_RE = /^[a-zA-Z0-9._:/-]{2,120}$/;
-const REVIEW_KEY_RE = /^[a-zA-Z0-9_-]{3,120}$/;
+const REVIEW_KEY_RE = /^[a-zA-Z0-9_+-]{3,120}$/;
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const DEFAULT_MODEL_FALLBACK = 'deepseek/deepseek-v4.1-flash-1214';
 const REVIEWS_DIR = path.resolve(process.cwd(), 'data', 'llm-reviews');
@@ -305,6 +306,11 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
           return;
         }
 
+        if (subpath === '/analysis' && req.method === 'GET') {
+          sendJson(res, 200, { hands: listAnalysisHands() });
+          return;
+        }
+
         if (subpath === '/detail' && req.method === 'GET') {
           const id = Number.parseInt(parsedUrl.searchParams.get('id') || '', 10);
           if (!Number.isInteger(id) || id <= 0) {
@@ -485,6 +491,7 @@ function createOpenRouterProxyPlugin(serverApiKey: string, defaultModel: string)
 
         if (
           subpath === '/' ||
+          subpath === '/analysis' ||
           subpath === '/detail' ||
           subpath === '/export' ||
           subpath === '/bookmark' ||

@@ -1,12 +1,13 @@
 import type React from 'react';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Coins, Database, Sparkles, ChevronLeft, ChevronRight, SlidersHorizontal } from 'lucide-react';
+import { ChartColumn, Coins, Database, Sparkles, ChevronLeft, ChevronRight, SlidersHorizontal } from 'lucide-react';
 
 import { PokerTable } from './components/PokerTable';
 import { TrainingSidebar } from './components/TrainingSidebar';
 import { MetricsSettingsModal } from './components/MetricsSettingsModal';
 import { LLMHandReviewModal } from './components/LLMHandReviewModal';
 import { HandHistoryDatabaseModal } from './components/HandHistoryDatabaseModal';
+import { AnalysisDashboard } from './components/analysis/AnalysisDashboard';
 
 import {
   createInitialState,
@@ -165,6 +166,7 @@ export const App: React.FC = () => {
   const [heroTargets, setHeroTargets] = useState<HeroPreflopTargets>(loadHeroPreflopTargets);
   const [reviewingHand, setReviewingHand] = useState<ReviewedHand | null>(null);
   const [showHandDb, setShowHandDb] = useState<boolean>(false);
+  const [showAnalysis, setShowAnalysis] = useState<boolean>(false);
   const [showMetricsSettings, setShowMetricsSettings] = useState<boolean>(false);
   const [isResizingSidebar, setIsResizingSidebar] = useState<boolean>(false);
   const resizeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -554,7 +556,8 @@ export const App: React.FC = () => {
     autoNextHand &&
     !autoNextPausedForHand &&
     !reviewingHand &&
-    !showHandDb;
+    !showHandDb &&
+    !showAnalysis;
 
   useEffect(() => {
     if (!shouldAutoStartNextHand) {
@@ -737,6 +740,26 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            onClick={() => setShowAnalysis(true)}
+            className="btn db-header-btn"
+            style={{
+              width: 'auto',
+              padding: '4px 11px',
+              fontSize: '0.75rem',
+              display: 'flex',
+              flexDirection: 'row',
+              gap: '6px',
+              alignItems: 'center',
+              cursor: 'pointer',
+              minHeight: '28px',
+            }}
+            title="Profit over time and results by starting hand and position"
+          >
+            <ChartColumn size={14} />
+            <span>Analysis</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
             className="btn btn-call"
             style={{
@@ -843,6 +866,10 @@ export const App: React.FC = () => {
           onResetSettings={handleResetSettings}
           onClose={() => setShowMetricsSettings(false)}
         />
+      )}
+
+      {showAnalysis && (
+        <AnalysisDashboard currentSessionId={sessionId} onClose={() => setShowAnalysis(false)} />
       )}
 
       {showHandDb && (

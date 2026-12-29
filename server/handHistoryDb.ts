@@ -7,7 +7,7 @@ import type { SQLInputValue } from 'node:sqlite';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.resolve(DATA_DIR, 'hand-history.sqlite');
 const REVIEWS_DIR = path.resolve(DATA_DIR, 'llm-reviews');
-const REVIEW_KEY_RE = /^[a-zA-Z0-9_-]{3,120}$/;
+const REVIEW_KEY_RE = /^[a-zA-Z0-9_+-]{3,120}$/;
 
 const VALID_POSITIONS = new Set(['BTN', 'SB', 'BB', 'UTG', 'UTG+1', 'MP1', 'MP2', 'CO']);
 const VALID_BUCKETS = new Set(['early', 'mid', 'late', 'blinds']);
@@ -1130,6 +1130,81 @@ export function exportHands(query: ListHandsQuery): HandDetailRecord[] {
       players: safeJsonParse<unknown[]>(row.players_json, []),
       actionLog: safeJsonParse<unknown[]>(row.action_log_json, []),
       handLogLines: safeJsonParse<string[]>(row.hand_log_lines_json, []),
+    };
+  });
+}
+
+interface ActionEventLike {
+  seatIndex?: number;
+  street?: string;
+  action?: string;
+  raisesCountBefore?: number;
+}
+
+/**
+ * One compact row per saved hand for the Analysis dashboard. Hero-level facts are
+ * derived here so the client never has to download full replay payloads.
+ */
+export function listAnalysisHands() {
+  const db = getHandHistoryDb();
+  const rows = db
+    .prepare(
+      `SELECT
+         id, session_id, hand_number, played_at, hero_position, hero_hand_key,
+         hero_net, rake, hero_won, hero_vpip, hero_pfr, hero_saw_flop,
+         reached_showdown, is_auto_hero, action_log_json,
+         json_extract(players_json, '$[0].isActive') AS hero_active,
+         json_extract(players_json, '$[0].streetActions') AS hero_actions_json,
+         json_extract(reviewed_hand_json, '$.heroCards') AS hero_cards_json,
+         json_extract(reviewed_hand_json, '$.finalBoard') AS board_json,
+         json_extract(reviewed_hand_json, '$.showdownHands') AS showdown_json,
+         json_array_length(reviewed_hand_json, '$.winnerSummaries') AS winner_count
+       FROM hands
+       ORDER BY played_at ASC, id ASC`
+    )
+    .all() as Record<string, unknown>[];
+
+  return rows.map(row => {
+    const heroEvents = safeJsonParse<ActionEventLike[]>(row.action_log_json, []).filter(
+      ev => ev.seatIndex === 0 && ev.street === 'preflop'
+    );
+    // Facing exactly one raise preflop is a 3-bet opportunity.
+    const threeBetSpots = heroEvents.filter(ev => ev.raisesCountBefore === 1);
+
+    const actions = safeJsonParse<Record<string, string[]>>(row.hero_actions_json, {});
+    const postflop = [...(actions.flop ?? []), ...(actions.turn ?? []), ...(actions.river ?? [])];
+
+    // `reached_showdown` describes the table, so also require that Hero was still in.
+    // Imported legacy hands have no player snapshots; fall back to the shown hands.
+    const heroStillIn =
+      row.hero_active === null || row.hero_active === undefined
+        ? safeJsonParse<{ seatIndex?: number }[]>(row.showdown_json, []).some(h => h.seatIndex === 0)
+        : Boolean(row.hero_active);
+
+    const heroWon = Boolean(row.hero_won);
+    const winnerCount = Math.max(1, Number(row.winner_count ?? 1));
+
+    return {
+      id: Number(row.id),
+      sessionId: String(row.session_id),
+      handNumber: Number(row.hand_number),
+      playedAt: String(row.played_at),
+      position: String(row.hero_position),
+      handKey: String(row.hero_hand_key),
+      cards: safeJsonParse<CardLike[]>(row.hero_cards_json, []),
+      board: safeJsonParse<CardLike[]>(row.board_json, []),
+      net: Number(row.hero_net ?? 0),
+      rakePaid: heroWon ? Number(row.rake ?? 0) / winnerCount : 0,
+      isAuto: Boolean(row.is_auto_hero),
+      won: heroWon,
+      vpip: Boolean(row.hero_vpip),
+      pfr: Boolean(row.hero_pfr),
+      threeBetChance: threeBetSpots.length > 0,
+      threeBet: threeBetSpots.some(ev => ev.action === 'raise'),
+      sawFlop: Boolean(row.hero_saw_flop),
+      showdown: Boolean(row.reached_showdown) && heroStillIn,
+      betsRaises: postflop.filter(a => a === 'bet' || a === 'raise').length,
+      calls: postflop.filter(a => a === 'call').length,
     };
   });
 }
