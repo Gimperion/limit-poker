@@ -452,6 +452,21 @@ function testLoosePreflopAndReview(): void {
   });
   assert(utgSpringAA.raise >= 0.85, `UTG AA after limping & facing a raise should 3-bet >=85% (got ${(utgSpringAA.raise * 100).toFixed(1)}%)`);
 
+  // Position-inelastic players open much the same range from UTG and the button
+  const positionSwing = (profile: AIProfile) => {
+    const open = (seatIndex: number) => 1 - getPreflopActionProbabilities({
+      profile, holeCards: k4o, seatIndex, btnIndex: 0, toCall: 4, raisesCount: 0,
+      potSize: 6, limpersBefore: 0, playersEnteredBefore: 0,
+    }).fold;
+    return open(0) - open(3);
+  };
+  const elastic: AIProfile = { ...AI_PROFILES[5] };
+  const inelastic: AIProfile = { ...elastic, positionInelastic: true };
+  assert(
+    positionSwing(inelastic) < positionSwing(elastic) * 0.4,
+    `Inelastic BTN-UTG swing (${positionSwing(inelastic).toFixed(2)}) should be far below elastic (${positionSwing(elastic).toFixed(2)})`
+  );
+
   // Hand Review flagging check
   let st = createInitialState(0);
   st = startHand(st);

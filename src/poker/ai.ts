@@ -24,6 +24,7 @@ export interface AIProfile {
   historyAwareness: number;   // 0.0 (none) to 1.0 (highly aware)
   preflopQuirk?: PreflopQuirk; // Recreational preflop hand-taste distortion (for loose/rec styles)
   tiltProne?: boolean;        // Can temporarily tilt after a big losing hand
+  positionInelastic?: boolean; // Plays much the same preflop range from every seat (common in live games)
 }
 
 export const AI_PROFILES: AIProfile[] = [
@@ -105,6 +106,16 @@ export const AI_PROFILES: AIProfile[] = [
     preflopQuirk: 'balanced',
   },
 ];
+
+// How often a generated player of each style barely adjusts preflop for position.
+// LP and LAG are already fully position-blind (isPositionAware: false); good TAGs always adjust.
+const POSITION_INELASTIC_CHANCE: Partial<Record<AIProfile['style'], number>> = {
+  TP: 0.70,
+  NIT: 0.50,
+  STANDARD: 0.35,
+};
+// Fraction of the normal position adjustment an inelastic player still makes.
+const INELASTIC_POSITION_SCALE = 0.25;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -362,6 +373,7 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   let posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
   // TAGs widen up in the CO and on the button, but less than the other styles.
   if (profile.style === 'TAG' && (seatDist === 0 || seatDist === 7)) posMod *= 0.7;
+  if (profile.positionInelastic) posMod *= INELASTIC_POSITION_SCALE;
 
   // TAGs raise on high-card strength: the multi-way drawing boost justifies a call, not a raise,
   // and Chen overrates low non-pairs (76s) and easily dominated offsuit hands (QTo, KTo) for raising.
@@ -987,6 +999,7 @@ export function getRandomAIProfile(name?: string): AIProfile {
     historyAwareness: sample(ranges.historyAwareness, 2),
     preflopQuirk,
     tiltProne,
+    positionInelastic: Math.random() < (POSITION_INELASTIC_CHANCE[style] ?? 0),
   };
 }
 

@@ -150,6 +150,7 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({
                       {p.profile.style}
                       {p.profile.preflopQuirk && p.profile.preflopQuirk !== 'balanced' ? ` (${p.profile.preflopQuirk})` : ''}
                       {p.profile.tiltProne ? ' · Tilt-prone' : ''}
+                      {p.profile.positionInelastic ? ' · Position-inelastic' : ''}
                       {(p.tiltHandsRemaining ?? 0) > 0 && (
                         <span style={{ color: '#f87171', fontWeight: 600 }}>
                           {` · Tilted (${p.tiltHandsRemaining}h)`}
