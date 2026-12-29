@@ -41,8 +41,8 @@ src/
 │   ├── evaluator.ts            # 5-card & 7-card hand evaluation, HandRankType (1..9), compareScores
 │   ├── gameEngine.ts           # GameState, Player, createInitialState, startHand, processAction,
 │   │                           # advanceStreet, endHandEarly, runShowdown, triggerAIAction
-│   └── ai.ts                   # AIProfile, STYLE_RANGES, Chen score, position mods, postflop strength,
-│                               # draw detection, board danger, intra-hand history awareness, makeAIDecision
+│   ├── ai.ts                   # AIProfile, STYLE_RANGES, preflop model, opponent reads, makeAIDecision
+│   └── postflopAI.ts           # Postflop bot decisions: range tracking, EV simulation, personality
 └── components/
     ├── PokerTable.tsx          # Felt table, board cards, pot/cap display, 8 seats, Hero action console
     ├── StatsPanel.tsx          # Session metrics (net balance, rake, win rate, flop%) + AI opponent list
@@ -105,22 +105,20 @@ Each AI seat samples parameters uniformly from `STYLE_RANGES`:
    - Pot odds: `-clamp(log2((potSize / toCall) / 2.0) * 0.8, -2, 2)`.
 5. Does **not** know *who* limped/raised, does **not** differentiate multi-way drawing hands, and has **no** cross-hand memory.
 
-### Postflop Logic (`makeAIDecision`, flop/turn/river)
-1. Computes `calculatePostFlopStrength` (0–100 scale):
-   - Made hands mapped into bands: HighCard (0–5), OnePair (8–35), TwoPair (35–48), Trips (50–60), Straight (60–70), Flush (70–80), FullHouse (80–90), Quads (90–95), SF (95–100).
-   - Draws (`evaluateDraws`) are **only** checked in the `HighCard` branch (FD: 22 flop / 12 turn; OESD: 18 / 10; Gutshot: 8 / 4).
-   - `analyzeBoardDanger` subtracts 10–28 points from OnePair/TwoPair/Trips on turn/river if the board has 4-to-a-flush or 4-to-a-straight.
-2. Base cutoffs: `raiseCutoff = 45 - agg * 15`, `callCutoff = 22 - agg * 10`.
-3. Modifiers:
-   - Field size: `+(activePlayersCount - 2) * 2.0`.
-   - Facing bet: `raiseCutoff += (toCall / minRaise) * 6`; `callCutoff -= clamp(log2((potSize / toCall) / 5.0) * 8.0, -15, 15)`.
-   - **Intra-hand history awareness** (`awareness = profile.historyAwareness * historyAwarenessScale`):
-     - Facing a bet: inspects active bettors' `getPlayerPastAggression` (prior streets only) and tightens `callCutoff` (`* 5.0`) and `raiseCutoff` (`* 6.5`).
-     - Checked to (`toCall === 0`): inspects active opponents' `getPlayerPastWeakness` (checked prior streets) and loosens `raiseCutoff` (`* 6.0`, floor 15).
-     - Checked-around streets: if flop and/or turn had `$0` bet by everyone, loosens `raiseCutoff` (`* 8.0`) and `callCutoff` (`* 4.0`).
-   - 3-bet/4-bet street caution (`raisesCount >= 2`): floors `raiseCutoff >= 65`, `callCutoff >= 18` (flop) or `35` (turn/river), disables bluffing.
-   - River draw failure: if `street === 'river'` and `strength < 25`, floors `callCutoff >= 25`, `raiseCutoff >= 50`.
-   - Bluff roll: if `raisesCount < 2` and `Math.random() < agg * 0.12`, forces `'raise'`.
+### Preflop Commitment Rules (`getPreflopActionProbabilities`)
+- Anyone who limped, completed the SB, or called a raise almost never folds for one more small bet (NIT 5%, TAG 3%, others 1.5%).
+- `TAG` enters unopened pots with a raise or not at all. The BB defends wider as pot odds improve. JJ+/AK are not folded to normal action.
+- Loose styles still limp too many hands on purpose. That is their leak, not a bug.
+
+### Postflop Logic (`src/poker/postflopAI.ts`)
+**Design goal: believable low-stakes opponents, not a strong bot.** Decisions should make sense from that player's point of view, with leaks that match the archetype.
+
+1. **Read opponents.** `readOpponent` (`ai.ts`) builds a believed preflop range from public actions and observed session stats. Bots never see real profiles or cards.
+2. **Narrow ranges.** `trackRange` reweights each opponent's 1,326 combos after every postflop action, re-ranking them on each new board. `awareness` (profile x settings slider) controls how much a bot trusts this.
+3. **Compare lines.** `evaluatePostflopSpot` simulates check/bet or fold/call/raise, including folds, callers and rough future-street costs.
+4. **Apply personality.** `decidePostflop` distorts the EVs using `TEMPERAMENTS` (stickiness, bluff frequency, slowplay), `postFlopAggression` and `randomnessFactor` (misreads).
+
+`buildActionTable` is the generic "how do people at this table act" model. Its constants were fitted to measured bot frequencies, so re-check it after large behavior changes.
 
 ---
 

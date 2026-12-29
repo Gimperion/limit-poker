@@ -15,6 +15,8 @@ import {
 } from '../src/poker/sessionMemory.ts';
 import { AI_PROFILES, getPreflopActionProbabilities } from '../src/poker/ai.ts';
 import type { AIProfile } from '../src/poker/ai.ts';
+import { decidePostflop, evaluatePostflopSpot } from '../src/poker/postflopAI.ts';
+import type { PostflopSpot } from '../src/poker/postflopAI.ts';
 import {
   evaluatePreflopSpot,
   DEFAULT_PREFLOP_TARGETS,
@@ -667,6 +669,75 @@ function testRandomStartAndSettings(): void {
   console.log('[PASS] Random Hero starting position (8/8 seats covered) & SimSettings validation verified.');
 }
 
+// =========================================================================
+// 8. Bot Rationality: no limp-folding, sane postflop decisions
+// =========================================================================
+function testBotRationality(): void {
+  const parse = (text: string): Card[] => text.split(' ').map(t => ({
+    rank: ('23456789TJQKA'.indexOf(t[0]) + 2) as Card['rank'],
+    suit: t[1].toUpperCase() as Card['suit'],
+  }));
+
+  // Limped UTG, raised behind, $4 to call into $26: folding is a rare lapse for every archetype
+  for (const profile of AI_PROFILES) {
+    for (const hand of ['As 4d', 'Ts Kd', '6h 4h', 'Kd 6s']) {
+      const { fold } = getPreflopActionProbabilities({
+        profile, holeCards: parse(hand), seatIndex: 3, btnIndex: 0, toCall: 4, raisesCount: 1,
+        potSize: 26, limpersBefore: 1, playersEnteredBefore: 2, alreadyInvested: 4,
+      });
+      assert(fold <= 0.06, `${profile.name} limp-folds ${hand} ${(fold * 100).toFixed(0)}% of the time`);
+    }
+  }
+
+  // Heads-up in position: villain (BB) check-calls to `street`, then bets (or checks) into us
+  const spot = (
+    profile: AIProfile, hand: string, board: string, potSize: number, toCall: number
+  ): PostflopSpot => {
+    const state = startHand(createInitialState(0));
+    const communityCards = parse(board);
+    const street = communityCards.length === 5 ? 'river' as const : 'turn' as const;
+    const players = state.players.map(p => ({
+      ...p, isActive: p.id === 2 || p.id === 7, hasActed: p.id === 2, isAllIn: false,
+      currentStreetBet: p.id === 2 ? toCall : 0,
+    }));
+    return {
+      profile, holeCards: parse(hand), communityCards, street, seatIndex: 7, btnIndex: 0,
+      toCall, currentBet: toCall, raisesCount: toCall > 0 ? 1 : 0, potSize, betSize: 8,
+      players, preflopAggressorId: 7, awareness: profile.historyAwareness,
+      opponents: [{ seatIndex: 2, preflopRange: new Float64Array(169).fill(1), aggression: 0, looseness: 0 }],
+      actionLog: toCall === 0 ? [] : [{
+        seatIndex: 2, playerName: 'V', position: 'BB', street, action: 'bet', amount: toCall,
+        potBefore: potSize - toCall, currentBetBefore: 0, raisesCountBefore: 0, raisesCountAfter: 1,
+        facingToCall: 0, isCheckRaise: false, isDonkBet: false, limpersBefore: 0,
+        activePlayersBefore: 2, playersEnteredBefore: 0,
+      }],
+    };
+  };
+  const rate = (s: PostflopSpot, action: 'fold' | 'call' | 'raise') => {
+    let hits = 0;
+    for (let i = 0; i < 300; i++) if (decidePostflop(s) === action) hits++;
+    return hits / 300;
+  };
+
+  const river = 'Kh 8c 5d 2s Jc';
+  for (const profile of AI_PROFILES) {
+    const name = profile.name;
+    assert(rate(spot(profile, 'Kc Qd', river, 56, 8), 'fold') < 0.1, `${name} folds top pair to one river bet at 7:1`);
+    assert(rate(spot(profile, 'Kc Kd', river, 56, 8), 'fold') === 0, `${name} folds top set on the river`);
+    assert(rate(spot(profile, '7h 6h', river, 56, 8), 'call') < 0.1, `${name} calls the river with 7-high`);
+    assert(rate(spot(profile, 'Ah 9h', 'Kh 8h 5d 2s', 48, 8), 'fold') < 0.1, `${name} folds the nut flush draw at 6:1 on the turn`);
+    assert(rate(spot(profile, 'Kc Kd', river, 48, 0), 'raise') > 0.8, `${name} checks back top set on the river`);
+  }
+
+  // A bet narrows the villain to stronger hands, so the same hand must lose equity
+  const marginal = spot(AI_PROFILES[0], 'Jd Ts', river, 56, 8);
+  const facingBet = evaluatePostflopSpot(marginal, 4000).equity;
+  const noInfo = evaluatePostflopSpot({ ...marginal, actionLog: [] }, 4000).equity;
+  assert(facingBet < noInfo - 0.1, `Villain's bet should reduce equity (${noInfo.toFixed(2)} -> ${facingBet.toFixed(2)})`);
+
+  console.log(`[PASS] Bot rationality: no limp-folds, sane turn/river decisions, betting narrows ranges (${(noInfo * 100).toFixed(0)}% -> ${(facingBet * 100).toFixed(0)}% equity).`);
+}
+
 testFastEvaluator();
 testHandAnalysis();
 testPreflopModel();
@@ -674,3 +745,4 @@ testRangeAndEquity();
 testFullSimulation();
 testLoosePreflopAndReview();
 testRandomStartAndSettings();
+testBotRationality();
