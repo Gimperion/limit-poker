@@ -13,8 +13,9 @@
  * Bots only ever use public information plus their own two cards.
  */
 import type { Card } from './deck';
-import { encodeCard, evaluate7CardFastEncoded } from './evaluator';
+import { HandRankType, encodeCard, evaluate7CardFastEncoded } from './evaluator';
 import type { ActionEvent, BettingStreet, Player } from './gameEngine';
+import { analyzePostFlopHand } from './handAnalysis';
 import { CANONICAL_HANDS } from './preflopModel';
 import type { AIProfile } from './ai';
 
@@ -70,6 +71,8 @@ type DrawKind = 0 | 1 | 2; // none, gutshot, flush draw / open-ender
 
 const BIG_BET = 8;
 const MAX_RAISES = 4;
+/** Big bets docked from calling a multi-way river bet with middle pair or worse. */
+const MULTIWAY_RIVER_PENALTY = 0.25;
 const TRIALS = 360;
 const BUCKETS = 101;
 /** Suit nibble 4 is out of range, so the evaluator treats this as "no card". */
@@ -382,6 +385,22 @@ function isLastToAct(spot: PostflopSpot): boolean {
   return spot.opponents.every(o => seatOrder(o.seatIndex, spot.btnIndex) < mine);
 }
 
+/** Seat of whoever last bet or raised on `street`, or null if it was checked through. */
+function lastAggressor(spot: PostflopSpot, street: PostflopStreet): number | null {
+  for (let i = spot.actionLog.length - 1; i >= 0; i--) {
+    const ev = spot.actionLog[i];
+    if (ev.street === street && (ev.action === 'bet' || ev.action === 'raise')) return ev.seatIndex;
+  }
+  return null;
+}
+
+/** True when another player who can still bet has not acted on this street. */
+function isYetToAct(spot: PostflopSpot, seat: number | null): boolean {
+  if (seat === null || seat === spot.seatIndex) return false;
+  const player = spot.players[seat];
+  return player.isActive && !player.isAllIn && !player.hasActed;
+}
+
 /** What later streets tend to add when we win, cost when we lose, and how much equity we realize. */
 function futureOutlook(bucket: number, draw: DrawKind, street: PostflopStreet, inPosition: boolean) {
   if (street === 'river') return { gain: 0, pay: 0, realize: 1 };
@@ -592,6 +611,25 @@ const TEMPERAMENTS: Record<AIProfile['style'], Temperament> = {
   TP: { callBias: -0.10, bluffFrequency: 0.03, checkToRaiser: 0.9, slowplay: 0.3 },
 };
 
+/** Middle pair or worse, counting only what the hole cards add to the board. */
+function isWeakShowdownHand(holeCards: Card[], communityCards: Card[]): boolean {
+  const { handEval, madeCategory, madeLabel } = analyzePostFlopHand(holeCards, communityCards);
+  if (handEval.type > HandRankType.ThreeOfAKind) return false;
+  switch (madeCategory) {
+    case 'second-pair':
+    case 'bottom-pair':
+    case 'underpair':
+    case 'board-pair-only':
+    case 'high-card':
+      return true;
+    case 'two-pair-board-paired':
+      // One pair of our own below the top board card.
+      return madeLabel === 'Two Pair (Paired Board)' || madeLabel === 'Low Two Pair (Paired Board)';
+    default:
+      return false;
+  }
+}
+
 export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   const ev = evaluatePostflopSpot(spot);
   const { profile, toCall, street, opponents } = spot;
@@ -610,8 +648,7 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   const effectiveAwareness = spot.awareness * (1 - tilt * 0.45);
   const streetScale = street === 'flop' ? 0.55 : 1;
   const isAggressor = spot.preflopAggressorId === spot.seatIndex;
-  const raiser = spot.preflopAggressorId !== null ? spot.players[spot.preflopAggressorId] : null;
-  const raiserStillToAct = Boolean(raiser && !isAggressor && raiser.isActive && !raiser.isAllIn && !raiser.hasActed);
+  const raiserStillToAct = isYetToAct(spot, spot.preflopAggressorId);
 
   let passive = ev.evPassive;
   // Passive players shy away from close bets, but even they notice when they are way ahead.
@@ -620,7 +657,15 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
   let aggressive = ev.evAggressive + nerve;
   // Sticky players still need something to look you up with on the river.
   const hopeless = street === 'river' && ev.handPercentile < 0.4;
-  if (toCall > 0 && !(hopeless && mood.callBias > 0)) passive += mood.callBias * streetScale;
+  // Live players rarely overcall a multi-way river bet with a thin hand, however good the price:
+  // someone usually has it. Stickier styles keep a little of their curiosity.
+  const thinMultiwayCall = street === 'river' && toCall > 0 && opponents.length >= 2 &&
+    ev.handPercentile < 0.9 && isWeakShowdownHand(spot.holeCards, spot.communityCards);
+  if (thinMultiwayCall) {
+    passive += Math.min(0, mood.callBias) + Math.max(0, mood.callBias) * 0.25 - MULTIWAY_RIVER_PENALTY;
+  } else if (toCall > 0 && !(hopeless && mood.callBias > 0)) {
+    passive += mood.callBias * streetScale;
+  }
 
   if (toCall === 0 && street === 'flop') {
     if (isAggressor) aggressive += opponents.length <= 2 ? 0.2 : 0.08;
@@ -655,6 +700,12 @@ export function decidePostflop(spot: PostflopSpot): 'fold' | 'call' | 'raise' {
       frequency *= 2;
     }
     if (Math.random() >= frequency) aggressive = -Infinity;
+  }
+
+  // Whoever bet the flop will often bet again, so a draw or bluff does better checking to them than
+  // leading into them on the turn. How much each style respects that varies.
+  if (toCall === 0 && street === 'turn' && ev.handPercentile < 0.8 && (ev.drawKind === 2 || isBluff)) {
+    if (isYetToAct(spot, lastAggressor(spot, 'flop'))) aggressive -= 0.15 + 0.3 * mood.checkToRaiser;
   }
 
   // Occasionally wait for the big-bet street with a monster on the flop.

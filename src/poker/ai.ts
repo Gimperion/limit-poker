@@ -358,7 +358,22 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   const quirkBonus = getPreflopQuirkAdjustment(holeCards, profile, rawChen);
   const effectiveScore = rawChen + contextBonus + quirkBonus;
 
-  const posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
+  const seatDist = seatDistance(seatIndex, btnIndex);
+  let posMod = profile.isPositionAware ? getPositionModifier(seatIndex, btnIndex, 8) : 0;
+  // TAGs widen up in the CO and on the button, but less than the other styles.
+  if (profile.style === 'TAG' && (seatDist === 0 || seatDist === 7)) posMod *= 0.7;
+
+  // TAGs raise on high-card strength: the multi-way drawing boost justifies a call, not a raise,
+  // and Chen overrates low non-pairs (76s) and easily dominated offsuit hands (QTo, KTo) for raising.
+  let raiseScore = effectiveScore;
+  if (profile.style === 'TAG' && holeCards.length === 2) {
+    const high = Math.max(holeCards[0].rank, holeCards[1].rank);
+    const low = Math.min(holeCards[0].rank, holeCards[1].rank);
+    const isOffsuit = holeCards[0].suit !== holeCards[1].suit;
+    const isLowNonPair = high !== low && high <= 9;
+    const isDominatedBroadway = isOffsuit && (high === 12 || high === 13) && low <= 10 && high !== low;
+    raiseScore = rawChen + Math.min(0, contextBonus) - (isLowNonPair ? 1.0 : 0) - (isDominatedBroadway ? 0.5 : 0);
+  }
 
   // Calibrated baseline shifts for realistic live 8-handed 4/8 Limit Hold'em:
   // More multi-way limping/calling and noticeably less aggressive preflop raising & 3-betting.
@@ -370,7 +385,7 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
   // Archetype PFR-to-VPIP discipline calibrated to typical 4/8 Limit tables
   if (profile.style === 'TAG') {
     callThreshold += 0.45;
-    raiseThreshold -= 1.9;
+    raiseThreshold -= 1.8;
   } else if (profile.style === 'STANDARD') {
     raiseThreshold += 0.85;
   } else if (profile.style === 'TP') {
@@ -381,10 +396,10 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
     raiseThreshold -= 0.8;
   }
 
-  const seatDist = seatDistance(seatIndex, btnIndex);
   const inBlinds = seatDist === 1 || seatDist === 2;
   // Good players enter an unopened pot with a raise or not at all.
-  if (profile.style === 'TAG' && raisesCount === 0 && limpersBefore === 0 && !inBlinds) {
+  const isTagOpening = profile.style === 'TAG' && raisesCount === 0 && limpersBefore === 0 && !inBlinds;
+  if (isTagOpening) {
     callThreshold = Math.max(callThreshold, raiseThreshold - 0.5);
   }
   // Put money in by choice (limp, completed SB, or called a raise) and the pot got raised again.
@@ -456,8 +471,8 @@ export function getPreflopActionProbabilities(params: PreflopProbabilityParams):
       : Math.max(0.55, profile.randomnessFactor * 0.72);
   const raiseTemp = Math.max(0.36, profile.randomnessFactor * 0.44);
 
-  let pContinue = toCall === 0 ? 1.0 : sigmoid((effectiveScore - callThreshold) / callTemp);
-  let pRaiseRaw = isCapped ? 0 : sigmoid((effectiveScore - raiseThreshold) / raiseTemp);
+  let pContinue = toCall === 0 ? 1.0 : sigmoid(((isTagOpening ? raiseScore : effectiveScore) - callThreshold) / callTemp);
+  let pRaiseRaw = isCapped ? 0 : sigmoid((raiseScore - raiseThreshold) / raiseTemp);
 
   // Diffuse recreational mixture noise for loose players (LP / LAG):
   // Allows occasional non-top-70% hands to sneak into limped/single-bet pots while also
